@@ -20,7 +20,9 @@ script permanente en `/data/adb/service.d/hotspot-filter.sh`.
 ## Estructura
 - `app/src/main/java/com/claude/roottem/Core.kt`: preferencias, validación de MAC, ejecución con `su`, generador de script.
 - `app/src/main/java/com/claude/roottem/MainActivity.kt`: interfaz (vistas por código, sin XML).
-- `app/src/main/assets/`: scripts de shell (`status.sh`, `apply.sh`, `remove.sh`, `show.sh`, `neigh.sh`) y plantilla `hotspot-filter.tpl`.
+- `app/src/main/assets/`: `hotspot-filter.sh` (servicio permanente que se instala en /data/adb/service.d; lee la configuración de /data/adb/roottem) y scripts auxiliares (`apply.sh`, `remove.sh`, `status.sh`, `state.sh`, `reset.sh`, `show.sh`, `vpnif.sh`, `vpncheck.sh`).
+- Cadenas iptables: HSFILTER (lista blanca), HSRATE (velocidad), HSACC (contadores de uso), HSBLK (cortados por cuota), HSDNS (dominios, string match), HSVPN (kill switch); nat: HSDNSNAT.
 
 ## Historial
 - 0.0.1: primera versión. Lista blanca (añadir, eliminar, desde conectados), límite KB/s por aparato, estado, aplicar, ver reglas, quitar todo, arranque automático.
+- 0.0.2: pestañas (Inicio, Dispositivos, Dominios, VPN, Ajustes); límite de velocidad global configurable y por aparato; uso de datos por aparato y cuota con corte de internet; lista de conectados con "Autorizar"; bloqueo de dominios (listas, pegar, presets) y opción AdGuard Home; sección VPN con enrutado del hotspot y kill switch; el servicio ahora lee su configuración de archivos.

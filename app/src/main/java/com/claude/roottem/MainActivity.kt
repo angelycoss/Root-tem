@@ -6,11 +6,16 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -20,41 +25,145 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var st: Store
-    private lateinit var root: LinearLayout
-    private lateinit var statusBox: LinearLayout
-    private lateinit var listBox: LinearLayout
+    private lateinit var content: LinearLayout
+    private lateinit var scroll: ScrollView
+    private lateinit var page: LinearLayout
     private lateinit var banner: TextView
+    private lateinit var statusBox: LinearLayout
+    private lateinit var devBox: LinearLayout
+    private lateinit var connBox: LinearLayout
+    private lateinit var domBox: LinearLayout
     private lateinit var rateEdit: EditText
     private lateinit var ifaceEdit: EditText
-    private lateinit var rateSwitch: Switch
+    private lateinit var portEdit: EditText
+    private lateinit var aghEdit: EditText
+    private lateinit var vifEdit: EditText
+    private val pages = ArrayList<LinearLayout>()
+    private val tabs = ArrayList<Button>()
+    private var cur = 0
+    private val h = Handler(Looper.getMainLooper())
+
+    // estado leído del teléfono
+    private class Neigh(val ip: String, val mac: String, val state: String)
+    private var neigh = ArrayList<Neigh>()
+    private var usage = HashMap<String, Pair<Long, Long>>()
+    private var blocked = HashSet<String>()
 
     private val green = Color.parseColor("#1B5E20")
     private val red = Color.parseColor("#B71C1C")
     private val grey = Color.parseColor("#757575")
+    private val orange = Color.parseColor("#E65100")
     private val bg = Color.parseColor("#F4F6F4")
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (cur == 1) loadState()
+            h.postDelayed(this, 6000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         st = Store(this)
-        val sv = ScrollView(this)
-        sv.setBackgroundColor(bg)
-        root = LinearLayout(this)
-        root.orientation = LinearLayout.VERTICAL
-        root.setPadding(dp(16), dp(24), dp(16), dp(32))
-        sv.addView(root)
-        setContentView(sv)
-        build()
-        refresh()
+        val outer = LinearLayout(this)
+        outer.orientation = LinearLayout.VERTICAL
+        outer.setBackgroundColor(bg)
+
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.VERTICAL
+        head.setPadding(dp(16), dp(20), dp(16), dp(4))
+        val title = TextView(this)
+        title.text = "Root-tem"
+        title.textSize = 24f
+        title.setTypeface(null, Typeface.BOLD)
+        title.setTextColor(green)
+        head.addView(title)
+        text(head, "Control del hotspot · v" + BuildConfig.VERSION_NAME, 12f, false, grey)
+        outer.addView(head)
+
+        val tabRow = LinearLayout(this)
+        tabRow.orientation = LinearLayout.HORIZONTAL
+        tabRow.setPadding(dp(8), 0, dp(8), 0)
+        val hs = HorizontalScrollView(this)
+        hs.isHorizontalScrollBarEnabled = false
+        hs.addView(tabRow)
+        outer.addView(hs)
+        val names = listOf("Inicio", "Dispositivos", "Dominios", "VPN", "Ajustes")
+        for (i in names.indices) {
+            val t = Button(this)
+            t.text = names[i]
+            t.isAllCaps = false
+            t.setOnClickListener { show(i) }
+            tabRow.addView(t, LinearLayout.LayoutParams(-2, dp(44)))
+            tabs.add(t)
+        }
+
+        scroll = ScrollView(this)
+        content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(16), dp(4), dp(16), dp(24))
+        scroll.addView(content)
+        outer.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.VERTICAL
+        bar.setPadding(dp(16), dp(6), dp(16), dp(10))
+        bar.setBackgroundColor(Color.WHITE)
+        banner = text(bar, "", 12f, true, orange)
+        banner.visibility = View.GONE
+        bar.addView(btn("Aplicar cambios", true) { apply() })
+        outer.addView(bar)
+        setContentView(outer)
+
+        newPage(); buildHome()
+        newPage(); buildDevices()
+        newPage(); buildDomains()
+        newPage(); buildVpn()
+        newPage(); buildSettings()
+        show(0)
     }
 
     override fun onResume() {
         super.onResume()
-        if (::statusBox.isInitialized) refresh()
+        h.postDelayed(ticker, 6000)
     }
 
-    // ---------- UI ----------
+    override fun onPause() {
+        super.onPause()
+        h.removeCallbacks(ticker)
+    }
+
+    private fun newPage() {
+        page = LinearLayout(this)
+        page.orientation = LinearLayout.VERTICAL
+        content.addView(page)
+        pages.add(page)
+    }
+
+    private fun show(i: Int) {
+        cur = i
+        for (k in pages.indices) {
+            pages[k].visibility = if (k == i) View.VISIBLE else View.GONE
+            tabs[k].setTextColor(if (k == i) Color.WHITE else green)
+            val d = GradientDrawable()
+            d.cornerRadius = dp(18).toFloat()
+            d.setColor(if (k == i) green else Color.TRANSPARENT)
+            tabs[k].background = d
+        }
+        scroll.scrollTo(0, 0)
+        when (i) {
+            0 -> refreshStatus()
+            1 -> loadState()
+            2 -> { renderDomains(); refreshStatus() }
+            3 -> refreshStatus()
+        }
+        refreshBanner()
+    }
+
+    // ---------- helpers de UI ----------
 
     private fun card(): LinearLayout {
         val c = LinearLayout(this)
@@ -68,7 +177,7 @@ class MainActivity : Activity() {
         val lp = LinearLayout.LayoutParams(-1, -2)
         lp.topMargin = dp(12)
         c.layoutParams = lp
-        root.addView(c)
+        page.addView(c)
         return c
     }
 
@@ -95,96 +204,56 @@ class MainActivity : Activity() {
         }
         b.background = d
         b.setOnClickListener { onClick() }
-        val lp = LinearLayout.LayoutParams(-1, dp(48))
+        val lp = LinearLayout.LayoutParams(-1, dp(46))
         lp.topMargin = dp(8)
         b.layoutParams = lp
         return b
     }
 
-    private fun build() {
-        val title = TextView(this)
-        title.text = "Root-tem"
-        title.textSize = 26f
-        title.setTypeface(null, Typeface.BOLD)
-        title.setTextColor(green)
-        root.addView(title)
-        text(root, "Control del hotspot · v" + BuildConfig.VERSION_NAME, 13f, false, grey)
-
-        // Estado
-        val c1 = card()
-        text(c1, "Estado", 16f, true)
-        statusBox = LinearLayout(this)
-        statusBox.orientation = LinearLayout.VERTICAL
-        c1.addView(statusBox)
-        banner = text(c1, "", 13f, true, Color.parseColor("#E65100"))
-        banner.visibility = View.GONE
-        c1.addView(btn("Actualizar estado", false) { refresh() })
-
-        // Lista blanca
-        val c2 = card()
-        text(c2, "Lista blanca de MAC", 16f, true)
-        text(c2, "Solo estos aparatos tendrán internet por el hotspot.", 12f, false, grey)
-        listBox = LinearLayout(this)
-        listBox.orientation = LinearLayout.VERTICAL
-        c2.addView(listBox)
-        c2.addView(btn("Añadir MAC", true) { addMacDialog("", "") })
-        c2.addView(btn("Añadir desde conectados", false) { pickConnected() })
-
-        // Límite
-        val c3 = card()
-        text(c3, "Límite de velocidad por aparato", 16f, true)
-        rateSwitch = Switch(this)
-        rateSwitch.text = "Activar límite"
-        rateSwitch.isChecked = st.useRate
-        rateSwitch.setOnCheckedChangeListener { _, v -> st.useRate = v; markDirty() }
-        c3.addView(rateSwitch)
-        val row = LinearLayout(this)
-        row.orientation = LinearLayout.HORIZONTAL
-        row.gravity = Gravity.CENTER_VERTICAL
-        c3.addView(row)
-        rateEdit = EditText(this)
-        rateEdit.inputType = InputType.TYPE_CLASS_NUMBER
-        rateEdit.setText(st.rateKb.toString())
-        rateEdit.layoutParams = LinearLayout.LayoutParams(dp(110), -2)
-        row.addView(rateEdit)
-        text(row, "  KB/s  (" + String.format("%.2f", st.rateKb / 1000.0) + " MB/s)", 13f, false, grey)
-        text(c3, "Se aplica a cada aparato, en subida y en bajada.", 12f, false, grey)
-
-        // Ajustes
-        val c4 = card()
-        text(c4, "Interfaz del hotspot", 16f, true)
-        ifaceEdit = EditText(this)
-        ifaceEdit.setText(st.iface)
-        ifaceEdit.setSingleLine(true)
-        c4.addView(ifaceEdit)
-        text(c4, "Normalmente swlan0 en el Galaxy A12.", 12f, false, grey)
-
-        // Acciones
-        val c5 = card()
-        text(c5, "Acciones", 16f, true)
-        c5.addView(btn("Aplicar cambios", true) { apply() })
-        c5.addView(btn("Ver reglas activas y contadores", false) { showRules() })
-        c5.addView(btn("Quitar todo (desactivar filtro)", false) { confirmRemove() })
+    private fun small(label: String, color: Int, onClick: () -> Unit): Button {
+        val b = Button(this)
+        b.text = label
+        b.isAllCaps = false
+        b.textSize = 12f
+        b.setTextColor(color)
+        b.setOnClickListener { onClick() }
+        b.layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+        return b
     }
 
-    private fun markDirty() {
-        st.dirty = true
-        refreshBanner()
+    private fun sw(parent: LinearLayout, label: String, on: Boolean, f: (Boolean) -> Unit): Switch {
+        val s = Switch(this)
+        s.text = label
+        s.isChecked = on
+        s.setPadding(0, dp(6), 0, dp(6))
+        s.setOnCheckedChangeListener { _, v -> f(v); markDirty() }
+        parent.addView(s)
+        return s
     }
 
-    private fun refreshBanner() {
-        if (st.dirty) {
-            banner.text = "Hay cambios sin aplicar. Toca \"Aplicar cambios\"."
-            banner.visibility = View.VISIBLE
-        } else {
-            banner.visibility = View.GONE
-        }
+    private fun watch(e: EditText) {
+        e.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { markDirty() }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+    }
+
+    private fun edit(parent: LinearLayout, value: String, hint: String, number: Boolean): EditText {
+        val e = EditText(this)
+        e.setSingleLine(true)
+        e.hint = hint
+        e.setText(value)
+        if (number) e.inputType = InputType.TYPE_CLASS_NUMBER
+        parent.addView(e)
+        watch(e)
+        return e
     }
 
     private fun dot(parent: LinearLayout, label: String, ok: Boolean?, detail: String) {
         val r = LinearLayout(this)
         r.orientation = LinearLayout.HORIZONTAL
-        r.setPadding(0, dp(4), 0, dp(4))
+        r.setPadding(0, dp(3), 0, dp(3))
         val d = TextView(this)
         d.text = "●  "
         d.setTextColor(if (ok == null) grey else if (ok) green else red)
@@ -192,54 +261,60 @@ class MainActivity : Activity() {
         val t = TextView(this)
         t.text = label + ": " + detail
         t.textSize = 14f
-        r.addView(t)
+        r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
         parent.addView(r)
     }
 
-    private fun renderList() {
-        listBox.removeAllViews()
-        val m = st.macs()
-        if (m.isEmpty()) {
-            val t = text(listBox, "Lista vacía: si aplicas el filtro, nadie tendrá internet.", 13f, true, red)
-            t.setPadding(0, dp(8), 0, dp(4))
-            return
-        }
-        for ((mac, name) in m) {
-            val r = LinearLayout(this)
-            r.orientation = LinearLayout.HORIZONTAL
-            r.gravity = Gravity.CENTER_VERTICAL
-            r.setPadding(0, dp(8), 0, dp(8))
-            val col = LinearLayout(this)
-            col.orientation = LinearLayout.VERTICAL
-            col.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            text(col, if (name.isEmpty()) "Sin nombre" else name, 15f, true)
-            val sub = mac + if (Mac.isRandom(mac)) "  (MAC aleatoria)" else ""
-            text(col, sub, 12f, false, if (Mac.isRandom(mac)) Color.parseColor("#E65100") else grey)
-            r.addView(col)
-            val del = Button(this)
-            del.text = "Eliminar"
-            del.isAllCaps = false
-            del.setTextColor(red)
-            del.setOnClickListener { confirmDelete(mac, name) }
-            r.addView(del)
-            listBox.addView(r)
+    private fun markDirty() {
+        if (!st.dirty) st.dirty = true
+        refreshBanner()
+    }
+
+    private fun refreshBanner() {
+        if (st.dirty) {
+            banner.text = "Hay cambios sin aplicar."
+            banner.visibility = View.VISIBLE
+        } else {
+            banner.visibility = View.GONE
         }
     }
 
-    // ---------- Acciones ----------
+    private fun info(title: String, msg: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(msg).setPositiveButton("Cerrar", null).show()
+    }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    // ---------- página: Inicio ----------
 
-    private fun refresh() {
-        renderList()
-        refreshBanner()
+    private fun buildHome() {
+        val c1 = card()
+        text(c1, "Estado", 16f, true)
+        statusBox = LinearLayout(this)
+        statusBox.orientation = LinearLayout.VERTICAL
+        c1.addView(statusBox)
+        c1.addView(btn("Actualizar estado", false) { refreshStatus() })
+
+        val c2 = card()
+        text(c2, "Cómo se usa", 16f, true)
+        text(c2, "1. Dispositivos: añade las MAC permitidas, pon límites de velocidad y de datos.\n" +
+            "2. Dominios: bloquea páginas o anuncios.\n" +
+            "3. VPN: saca el tráfico del hotspot por tu VPN.\n" +
+            "4. Toca \"Aplicar cambios\" (abajo). Queda activo también tras reiniciar.", 13f, false, grey)
+
+        val c3 = card()
+        text(c3, "Herramientas", 16f, true)
+        c3.addView(btn("Ver reglas activas y contadores", false) { showRules() })
+        c3.addView(btn("Quitar todo (desactivar filtros)", false) { confirmRemove() })
+    }
+
+    private fun refreshStatus() {
         statusBox.removeAllViews()
-        val t = TextView(this)
-        t.text = "Comprobando..."
-        statusBox.addView(t)
+        val w = TextView(this)
+        w.text = "Comprobando..."
+        statusBox.addView(w)
         val iface = st.iface
+        val vif = st.vpnIface
         thread {
-            val r = Root.runAsset(this, "status.sh", iface, 20)
+            val r = Root.runAsset(this, "status.sh", iface, vif)
             val kv = HashMap<String, String>()
             for (l in r.out.lines()) {
                 val i = l.indexOf('=')
@@ -249,24 +324,154 @@ class MainActivity : Activity() {
                 statusBox.removeAllViews()
                 if (kv["ROOT"] != "0") {
                     dot(statusBox, "Root", false, "sin acceso. Abre Magisk y permite Root-tem.")
-                    if (r.out.isNotBlank() && kv["ROOT"] == null) {
-                        text(statusBox, r.out.trim(), 12f, false, grey)
-                    }
+                    if (kv["ROOT"] == null && r.out.isNotBlank()) text(statusBox, r.out.trim(), 12f, false, grey)
                     return@runOnUiThread
                 }
                 dot(statusBox, "Root", true, "concedido")
                 dot(statusBox, "Hotspot (" + iface + ")", kv["HS"] == "1", if (kv["HS"] == "1") "encendido" else "apagado")
+                dot(statusBox, "Servicio permanente", kv["SVC"] == "1" && kv["P"] == "1",
+                    if (kv["P"] != "1") "no instalado" else if (kv["SVC"] == "1") "en marcha" else "instalado, detenido")
                 dot(statusBox, "Filtro MAC", kv["F"] == "1", if (kv["F"] == "1") "activo" else "inactivo")
                 val lim = kv["R"] == "1" && kv["L"] == "1"
-                dot(statusBox, "Límite de velocidad", if (kv["R"] == "1" && kv["L"] != "1") null else lim,
-                    if (lim) "activo" else if (kv["R"] == "1") "sin reglas (desactivado)" else "inactivo")
-                dot(statusBox, "Arranque automático", kv["P"] == "1", if (kv["P"] == "1") "instalado" else "no instalado")
-                dot(statusBox, "IPv6", if (kv["V6"] == "1") true else null, if (kv["V6"] == "1") "también filtrado" else "no disponible")
+                dot(statusBox, "Límites de velocidad", if (kv["R"] == "1" && kv["L"] != "1") null else lim,
+                    if (lim) "activos" else if (kv["R"] == "1") "sin reglas" else "inactivos")
+                val dn = kv["DNSR"]?.toIntOrNull() ?: 0
+                dot(statusBox, "Filtro de dominios", if (kv["STR"] == "1") (if (dn > 0) true else null) else false,
+                    if (kv["STR"] != "1") "tu kernel no lo soporta" else if (dn > 0) dn.toString() + " reglas" else "sin reglas")
+                dot(statusBox, "AdGuard Home", if (kv["AGH"] == "1") true else null, if (kv["AGH"] == "1") "en marcha" else "apagado")
+                dot(statusBox, "VPN (" + vif + ")", if (kv["VUP"] == "1") true else null, if (kv["VUP"] == "1") "interfaz activa" else "interfaz no encontrada")
+                if (st.vpnOn) dot(statusBox, "Hotspot por la VPN", kv["VRT"] == "1", if (kv["VRT"] == "1") "ruta activa" else "ruta no activa")
+                dot(statusBox, "IPv6", if (kv["V6"] == "1") true else null, if (kv["V6"] == "1") "filtrado también" else "no disponible")
             }
         }
     }
 
-    private fun addMacDialog(mac0: String, name0: String) {
+    // ---------- página: Dispositivos ----------
+
+    private fun buildDevices() {
+        val c1 = card()
+        text(c1, "Lista blanca", 16f, true)
+        text(c1, "Solo estos aparatos tienen internet. Cada uno puede tener su límite de velocidad y su cuota de datos; al superar la cuota se le corta el internet.", 12f, false, grey)
+        devBox = LinearLayout(this)
+        devBox.orientation = LinearLayout.VERTICAL
+        c1.addView(devBox)
+        c1.addView(btn("Añadir MAC", true) { editDevice("", "", Dev("", 0, 0), true) })
+        c1.addView(btn("Reiniciar el uso de todos", false) { resetUsage("all") })
+
+        val c2 = card()
+        text(c2, "Conectados ahora", 16f, true)
+        text(c2, "Se actualiza solo cada pocos segundos.", 12f, false, grey)
+        connBox = LinearLayout(this)
+        connBox.orientation = LinearLayout.VERTICAL
+        c2.addView(connBox)
+        c2.addView(btn("Actualizar", false) { loadState() })
+    }
+
+    private fun loadState() {
+        val iface = st.iface
+        thread {
+            val r = Root.runAsset(this, "state.sh", iface)
+            val n = ArrayList<Neigh>()
+            val u = HashMap<String, Pair<Long, Long>>()
+            val b = HashSet<String>()
+            var sec = ""
+            for (l in r.out.lines()) {
+                val t = l.trim()
+                if (t.startsWith("##")) { sec = t; continue }
+                if (t.isEmpty()) continue
+                when (sec) {
+                    "##NEIGH" -> {
+                        if (t.contains("FAILED") || t.contains("INCOMPLETE")) continue
+                        val p = t.split(Regex("\\s+"))
+                        val i = p.indexOf("lladdr")
+                        if (i > 0 && i + 1 < p.size && !p[0].contains(":")) {
+                            val mac = Mac.norm(p[i + 1])
+                            if (mac != null) n.add(Neigh(p[0], mac, p.last()))
+                        }
+                    }
+                    "##USAGE" -> {
+                        val p = t.split(" ")
+                        if (p.size >= 3) u[p[0]] = Pair(p[1].toLongOrNull() ?: 0L, p[2].toLongOrNull() ?: 0L)
+                    }
+                    "##BLOCKED" -> b.add(t)
+                }
+            }
+            runOnUiThread {
+                neigh = n
+                usage = u
+                blocked = b
+                renderDevices()
+            }
+        }
+    }
+
+    private fun renderDevices() {
+        devBox.removeAllViews()
+        val devs = st.devices()
+        if (devs.isEmpty()) {
+            val t = text(devBox, "Lista vacía: si aplicas el filtro, nadie tendrá internet.", 13f, true, red)
+            t.setPadding(0, dp(8), 0, dp(4))
+        }
+        for ((mac, d) in devs) {
+            val box = LinearLayout(this)
+            box.orientation = LinearLayout.VERTICAL
+            box.setPadding(0, dp(10), 0, dp(6))
+            text(box, if (d.name.isEmpty()) "Sin nombre" else d.name, 15f, true)
+            val rnd = Mac.isRandom(mac)
+            text(box, mac + (if (rnd) "  (MAC aleatoria)" else ""), 12f, false, if (rnd) orange else grey)
+            val ip = neigh.firstOrNull { it.mac == mac }?.ip
+            val us = usage[mac] ?: Pair(0L, 0L)
+            text(box, (if (ip != null) "IP " + ip + " · " else "Sin conexión · ") +
+                "↑ " + Fmt.bytes(us.first) + "  ↓ " + Fmt.bytes(us.second) + "  (total " + Fmt.bytes(us.first + us.second) + ")", 12f)
+            text(box, "Velocidad: " + (if (d.rateKb > 0) Fmt.rate(d.rateKb) else if (st.useRate) "global, " + Fmt.rate(st.rateKb) else "sin límite"), 12f, false, grey)
+            if (d.quotaMb > 0) {
+                val cut = blocked.contains(mac)
+                text(box, "Cuota: " + Fmt.bytes(us.first + us.second) + " de " + Fmt.quota(d.quotaMb) +
+                    (if (cut) "  · SIN INTERNET (cuota superada)" else ""), 12f, cut, if (cut) red else grey)
+            } else {
+                text(box, "Cuota: sin límite", 12f, false, grey)
+            }
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.addView(small("Editar", green) { editDevice(mac, d.name, d, false) })
+            row.addView(small("Reiniciar uso", green) { resetUsage(mac) })
+            row.addView(small("Eliminar", red) { confirmDelete(mac, d.name) })
+            box.addView(row)
+            devBox.addView(box)
+        }
+
+        connBox.removeAllViews()
+        if (neigh.isEmpty()) {
+            text(connBox, "Ningún aparato activo (enciende el hotspot).", 13f, false, grey)
+        }
+        for (n in neigh) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(0, dp(6), 0, dp(6))
+            val ok = devs.containsKey(n.mac)
+            val name = devs[n.mac]?.name ?: ""
+            val col = LinearLayout(this)
+            col.orientation = LinearLayout.VERTICAL
+            text(col, n.ip + (if (name.isNotEmpty()) "  ·  " + name else ""), 14f, true)
+            text(col, n.mac + "  ·  " + n.state + (if (Mac.isRandom(n.mac)) "  · aleatoria" else ""), 11f, false, grey)
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+            if (ok) {
+                val t = TextView(this)
+                t.text = "✓ autorizado"
+                t.setTextColor(green)
+                t.textSize = 12f
+                row.addView(t)
+            } else {
+                val b = small("Autorizar", orange) { editDevice(n.mac, "", Dev("", 0, 0), true) }
+                b.layoutParams = LinearLayout.LayoutParams(dp(110), dp(40))
+                row.addView(b)
+            }
+            connBox.addView(row)
+        }
+    }
+
+    private fun editDevice(mac0: String, name0: String, d0: Dev, isNew: Boolean) {
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(dp(20), dp(8), dp(20), 0)
@@ -274,29 +479,46 @@ class MainActivity : Activity() {
         e1.hint = "MAC (aa:bb:cc:dd:ee:ff)"
         e1.setText(mac0)
         e1.setSingleLine(true)
-        e1.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        e1.isEnabled = isNew || mac0.isEmpty()
+        box.addView(e1)
         val e2 = EditText(this)
         e2.hint = "Nombre (opcional)"
         e2.setText(name0)
         e2.setSingleLine(true)
-        box.addView(e1)
         box.addView(e2)
+        val e3 = EditText(this)
+        e3.hint = "Velocidad máx. en KB/s (vacío = límite global)"
+        e3.inputType = InputType.TYPE_CLASS_NUMBER
+        if (d0.rateKb > 0) e3.setText(d0.rateKb.toString())
+        box.addView(e3)
+        val e4 = EditText(this)
+        e4.hint = "Cuota de datos en MB (vacío = sin cuota)"
+        e4.inputType = InputType.TYPE_CLASS_NUMBER
+        if (d0.quotaMb > 0) e4.setText(d0.quotaMb.toString())
+        box.addView(e4)
+        text(box, "1 GB = 1024 MB. 1000 KB/s = 1 MB/s. Al llegar a la cuota (subida + bajada) se corta el internet de ese aparato hasta que reinicies su uso o subas la cuota.", 11f, false, grey)
+        val sv = ScrollView(this)
+        sv.addView(box)
         AlertDialog.Builder(this)
-            .setTitle("Añadir a la lista blanca")
-            .setView(box)
-            .setPositiveButton("Añadir") { _, _ ->
+            .setTitle(if (isNew) "Añadir a la lista blanca" else "Editar aparato")
+            .setView(sv)
+            .setPositiveButton("Guardar") { _, _ ->
                 val mac = Mac.norm(e1.text.toString())
+                val rate = e3.text.toString().trim().toIntOrNull() ?: 0
+                val quota = e4.text.toString().trim().toIntOrNull() ?: 0
                 if (mac == null) {
                     toast("MAC no válida. Formato: aa:bb:cc:dd:ee:ff")
+                } else if (rate < 0 || rate > 100000 || (rate in 1..9)) {
+                    toast("Velocidad no válida (10 a 100000 KB/s)")
+                } else if (quota < 0 || quota > 10000000) {
+                    toast("Cuota no válida")
                 } else {
-                    val m = st.macs()
-                    m[mac] = e2.text.toString().trim()
-                    st.saveMacs(m)
+                    val m = st.devices()
+                    m[mac] = Dev(e2.text.toString().trim(), rate, quota)
+                    st.saveDevices(m)
                     markDirty()
-                    renderList()
-                    if (Mac.isRandom(mac)) {
-                        toast("Aviso: es una MAC aleatoria. Si el aparato olvida la red, cambiará.")
-                    }
+                    renderDevices()
+                    if (isNew && Mac.isRandom(mac)) toast("Aviso: MAC aleatoria. Si el aparato olvida la red, cambiará.")
                 }
             }
             .setNegativeButton("Cancelar", null)
@@ -308,98 +530,301 @@ class MainActivity : Activity() {
             .setTitle("Eliminar de la lista")
             .setMessage((if (name.isEmpty()) mac else name + "\n" + mac) + "\n\nDejará de tener internet cuando apliques los cambios.")
             .setPositiveButton("Eliminar") { _, _ ->
-                val m = st.macs()
+                val m = st.devices()
                 m.remove(mac)
-                st.saveMacs(m)
+                st.saveDevices(m)
                 markDirty()
-                renderList()
+                renderDevices()
             }
             .setNegativeButton("Cancelar", null)
             .show()
     }
 
-    private fun pickConnected() {
-        val iface = st.iface
-        toast("Buscando aparatos conectados...")
-        thread {
-            val r = Root.runAsset(this, "neigh.sh", iface, 20)
-            val found = LinkedHashMap<String, String>() // mac -> ip
-            for (l in r.out.lines()) {
-                if (l.contains("FAILED") || l.contains("INCOMPLETE")) continue
-                val p = l.trim().split(Regex("\\s+"))
-                val i = p.indexOf("lladdr")
-                if (i > 0 && i + 1 < p.size) {
-                    val mac = Mac.norm(p[i + 1]) ?: continue
-                    found[mac] = p[0]
+    private fun resetUsage(who: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Reiniciar uso")
+            .setMessage(if (who == "all") "Se pone a cero el uso de todos los aparatos." else "Se pone a cero el uso de este aparato (y se restablece su internet si estaba cortado por cuota).")
+            .setPositiveButton("Reiniciar") { _, _ ->
+                thread {
+                    val r = Root.runAsset(this, "reset.sh", who)
+                    runOnUiThread {
+                        toast(if (r.out.contains("OK")) "Uso reiniciado" else "Error: " + r.out.trim())
+                        loadState()
+                    }
                 }
             }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // ---------- página: Dominios ----------
+
+    private val presetSocial = listOf("tiktok.com", "tiktokv.com", "facebook.com", "fbcdn.net", "instagram.com", "twitter.com", "x.com", "snapchat.com")
+    private val presetAds = listOf("doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com", "adnxs.com", "taboola.com", "outbrain.com", "moatads.com", "applovin.com", "mopub.com", "unityads.unity3d.com", "ads.tiktok.com")
+
+    private fun buildDomains() {
+        val c1 = card()
+        text(c1, "Bloqueo de dominios", 16f, true)
+        text(c1, "Bloquea nombres de páginas para todos los aparatos del hotspot, sin instalar nada. Funciona sobre las consultas DNS que pasan por el A12. Cada dominio incluye sus subdominios (tiktok.com bloquea también www.tiktok.com).", 12f, false, grey)
+        sw(c1, "Activar bloqueo de dominios", st.dnsBlock) { st.dnsBlock = it }
+        domBox = LinearLayout(this)
+        domBox.orientation = LinearLayout.VERTICAL
+        c1.addView(domBox)
+        c1.addView(btn("Añadir dominio", true) { addDomainDialog() })
+        c1.addView(btn("Pegar lista de dominios", false) { pasteDomains() })
+        c1.addView(btn("Añadir lista: redes sociales", false) { addPreset(presetSocial) })
+        c1.addView(btn("Añadir lista: anuncios y rastreo", false) { addPreset(presetAds) })
+        c1.addView(btn("Vaciar lista", false) { st.saveDomains(emptyList()); markDirty(); renderDomains() })
+
+        val c2 = card()
+        text(c2, "Cierra las salidas", 16f, true)
+        sw(c2, "Bloquear DNS privado (puerto 853)", st.blockDot) { st.blockDot = it }
+        text(c2, "Android y Chrome pueden usar DNS cifrado y saltarse el bloqueo. Esto corta el DNS privado clásico (DoT) y fuerza a usar el DNS normal. No frena el DNS sobre HTTPS dentro del navegador: en cada aparato conviene desactivar \"DNS seguro\" en Chrome.", 12f, false, grey)
+
+        val c3 = card()
+        text(c3, "AdGuard Home (opcional, bloqueo avanzado)", 16f, true)
+        text(c3, "Con AdGuard Home en Termux tienes listas enormes de anuncios y rastreadores. Pasos:\n" +
+            "1. En Termux (sin su): pkg update -y && pkg install -y curl tar\n" +
+            "2. cd ~ && curl -L -o agh.tar.gz https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/AdGuardHome_linux_arm64.tar.gz\n" +
+            "3. tar xzf agh.tar.gz && cd AdGuardHome && ./AdGuardHome\n" +
+            "4. En el navegador abre http://127.0.0.1:3000 y en el asistente pon el servidor DNS en el puerto indicado abajo (5353). Cierra Termux con Ctrl+C cuando termines: la app lo arrancará sola.\n" +
+            "5. Aquí activa las dos opciones de abajo y toca \"Aplicar cambios\".", 12f, false, grey).setTextIsSelectable(true)
+        sw(c3, "Redirigir el DNS del hotspot a AdGuard Home", st.redirDns) { st.redirDns = it }
+        text(c3, "Si AdGuard Home no está en marcha, los aparatos se quedan sin DNS. Apaga esta opción para recuperarlo.", 11f, false, red)
+        text(c3, "Puerto DNS de AdGuard Home", 12f, false, grey)
+        portEdit = edit(c3, st.redirPort.toString(), "5353", true)
+        sw(c3, "Arrancar AdGuard Home automáticamente", st.aghAuto) { st.aghAuto = it }
+        text(c3, "Carpeta donde está AdGuard Home", 12f, false, grey)
+        aghEdit = edit(c3, st.aghDir, "/data/data/com.termux/files/home/AdGuardHome", false)
+        renderDomains()
+    }
+
+    private val domRe = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+    private fun cleanDomain(s: String): String? {
+        var t = s.trim().lowercase()
+        t = t.removePrefix("http://").removePrefix("https://").removePrefix("www.")
+        t = t.substringBefore("/").trim()
+        return if (domRe.matches(t) && t.length <= 100) t else null
+    }
+
+    private fun renderDomains() {
+        domBox.removeAllViews()
+        val ds = st.domains()
+        if (ds.isEmpty()) {
+            val t = text(domBox, "Sin dominios bloqueados.", 13f, false, grey)
+            t.setPadding(0, dp(8), 0, dp(4))
+            return
+        }
+        text(domBox, ds.size.toString() + " dominios", 12f, true, green).setPadding(0, dp(8), 0, 0)
+        for (d in ds) {
+            val r = LinearLayout(this)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            val t = TextView(this)
+            t.text = d
+            t.textSize = 14f
+            r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            val b = small("Quitar", red) {
+                val s = st.domains()
+                s.remove(d)
+                st.saveDomains(s)
+                markDirty()
+                renderDomains()
+            }
+            b.layoutParams = LinearLayout.LayoutParams(dp(90), dp(38))
+            r.addView(b)
+            domBox.addView(r)
+        }
+    }
+
+    private fun addDomains(list: List<String>): Int {
+        val s = st.domains()
+        var n = 0
+        for (x in list) {
+            val c = cleanDomain(x) ?: continue
+            if (s.size >= 300) break
+            if (s.add(c)) n++
+        }
+        if (n > 0) {
+            st.saveDomains(s)
+            markDirty()
+            renderDomains()
+        }
+        return n
+    }
+
+    private fun addPreset(l: List<String>) {
+        toast("Añadidos: " + addDomains(l))
+    }
+
+    private fun addDomainDialog() {
+        val e = EditText(this)
+        e.hint = "ejemplo.com"
+        e.setSingleLine(true)
+        e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        val box = LinearLayout(this)
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        box.addView(e, LinearLayout.LayoutParams(-1, -2))
+        AlertDialog.Builder(this)
+            .setTitle("Bloquear dominio")
+            .setView(box)
+            .setPositiveButton("Añadir") { _, _ ->
+                if (addDomains(listOf(e.text.toString())) == 0) toast("Dominio no válido o ya está en la lista")
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun pasteDomains() {
+        val e = EditText(this)
+        e.hint = "Un dominio por línea"
+        e.minLines = 5
+        e.gravity = Gravity.TOP
+        val box = LinearLayout(this)
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        box.addView(e, LinearLayout.LayoutParams(-1, -2))
+        AlertDialog.Builder(this)
+            .setTitle("Pegar lista")
+            .setView(box)
+            .setPositiveButton("Añadir") { _, _ ->
+                val parts = e.text.toString().split(Regex("[\\s,;]+"))
+                toast("Añadidos: " + addDomains(parts))
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // ---------- página: VPN ----------
+
+    private fun buildVpn() {
+        val c0 = card()
+        text(c0, "Hotspot por la VPN", 16f, true)
+        text(c0, "Hace que todo lo que usen los aparatos de tu hotspot salga cifrado por tu VPN (Proton VPN u otra), y no solo las apps del A12. Es una función experimental: depende de tu Android y de la app de VPN. Si algo falla, apaga el interruptor, toca \"Aplicar cambios\" y todo vuelve a la normalidad.", 12f, false, grey)
+
+        val c1 = card()
+        text(c1, "Qué hay que hacer, paso a paso", 16f, true)
+        text(c1, "1. Instala la app de Proton VPN (o WireGuard) en el A12 y entra con tu cuenta.\n\n" +
+            "2. En la app, elige el protocolo WireGuard: gasta menos procesador. Desactiva \"Split tunneling\" (túnel dividido) para que no haya apps fuera de la VPN.\n\n" +
+            "3. Conecta la VPN en el A12 y comprueba que el icono de llave aparece arriba.\n\n" +
+            "4. Ajustes de Android → Conexiones → Más ajustes de conexión → VPN → engranaje junto a Proton VPN: activa \"VPN siempre activada\" y \"Bloquear conexiones sin VPN\".\n\n" +
+            "5. Vuelve aquí, toca \"Detectar interfaz\" y elige la interfaz que aparece (suele ser tun0 o wg0).\n\n" +
+            "6. Activa \"Enrutar hotspot por la VPN\" y \"Kill switch del hotspot\", y toca \"Aplicar cambios\".\n\n" +
+            "7. Toca \"Comprobar VPN\": debe mostrar la interfaz, la regla de ruta, la tabla 200 con una ruta default y respuesta al ping.\n\n" +
+            "8. En un aparato del hotspot abre una página que muestre tu IP pública: debe salir la del servidor de Proton, no la de Starlink.", 12f)
+
+        val c2 = card()
+        text(c2, "Opciones", 16f, true)
+        sw(c2, "Enrutar hotspot por la VPN", st.vpnOn) { st.vpnOn = it }
+        text(c2, "Crea una ruta especial (tabla 200) y una regla NAT para que el tráfico de swlan0 salga por la VPN.", 11f, false, grey)
+        sw(c2, "Kill switch del hotspot", st.vpnKill) { st.vpnKill = it }
+        text(c2, "Si la VPN se cae, los aparatos del hotspot se quedan sin internet en lugar de salir sin cifrar. Recomendado.", 11f, false, grey)
+        text(c2, "Interfaz de la VPN", 12f, true, grey).setPadding(0, dp(8), 0, 0)
+        vifEdit = edit(c2, st.vpnIface, "tun0", false)
+        c2.addView(btn("Detectar interfaz", false) { detectVpn() })
+        c2.addView(btn("Comprobar VPN", false) { checkVpn() })
+
+        val c3 = card()
+        text(c3, "Ten en cuenta", 16f, true)
+        text(c3, "• Velocidad: con VPN el A12 reparte unos 1 a 2 MB/s (1000 a 2000 KB/s) en total entre todos los aparatos.\n" +
+            "• Tus aparatos mostrarán la IP del servidor de Proton, no la de Puerto Rico; cambian los anuncios y la región de algunos servicios.\n" +
+            "• Si cambias de servidor en Proton, la interfaz suele seguir siendo la misma.\n" +
+            "• Con el kill switch activo y la VPN apagada, el hotspot no da internet. Es lo esperado.\n" +
+            "• El DNS de los aparatos pasa por el A12: con AdGuard Home sus consultas también salen por la VPN.", 12f, false, grey)
+    }
+
+    private fun detectVpn() {
+        thread {
+            val r = Root.runAsset(this, "vpnif.sh")
+            val list = r.out.lines().map { it.trim() }.filter { it.isNotEmpty() }
             runOnUiThread {
-                if (found.isEmpty()) {
-                    toast("No hay aparatos activos. Enciende el hotspot y abre una página en cada aparato.")
-                    return@runOnUiThread
+                if (list.isEmpty()) {
+                    info("Sin interfaces de VPN", "No hay ninguna VPN activa. Conecta Proton VPN en el A12 y vuelve a intentarlo.")
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("Elige la interfaz")
+                        .setItems(list.toTypedArray()) { _, i -> vifEdit.setText(list[i]) }
+                        .show()
                 }
-                val macs = found.keys.toList()
-                val known = st.macs()
-                val labels = macs.map {
-                    found[it] + "  " + it + (if (Mac.isRandom(it)) "  (aleatoria)" else "") + (if (known.containsKey(it)) "  ✓" else "")
-                }.toTypedArray()
-                val checked = BooleanArray(macs.size) { false }
-                AlertDialog.Builder(this)
-                    .setTitle("Aparatos conectados")
-                    .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
-                    .setPositiveButton("Añadir") { _, _ ->
-                        val m = st.macs()
-                        var n = 0
-                        for (k in macs.indices) {
-                            if (checked[k] && !m.containsKey(macs[k])) {
-                                m[macs[k]] = ""
-                                n++
-                            }
-                        }
-                        if (n > 0) {
-                            st.saveMacs(m)
-                            markDirty()
-                            renderList()
-                        }
-                        toast(if (n > 0) "Añadidos: " + n else "No se añadió ninguno")
-                    }
-                    .setNegativeButton("Cancelar", null)
-                    .show()
             }
         }
     }
 
-    private fun apply() {
-        val kb = rateEdit.text.toString().trim().toIntOrNull()
-        if (kb == null || kb < 10 || kb > 100000) {
-            toast("Velocidad no válida (10 a 100000 KB/s)")
-            return
-        }
-        val iface = ifaceEdit.text.toString().trim()
-        if (!Regex("^[A-Za-z0-9_.-]{2,15}$").matches(iface)) {
+    private fun checkVpn() {
+        val vif = vifEdit.text.toString().trim()
+        if (!Regex("^[A-Za-z0-9_.-]{2,15}$").matches(vif)) {
             toast("Nombre de interfaz no válido")
             return
         }
+        val iface = st.iface
+        toast("Comprobando...")
+        thread {
+            val r = Root.runAsset(this, "vpncheck.sh", vif, iface, "200")
+            runOnUiThread { dialogText("Comprobación de la VPN", r.out.trim()) }
+        }
+    }
+
+    // ---------- página: Ajustes ----------
+
+    private fun buildSettings() {
+        val c1 = card()
+        text(c1, "Límite de velocidad global", 16f, true)
+        text(c1, "Se aplica a cada aparato que no tenga su propio límite, en subida y en bajada.", 12f, false, grey)
+        sw(c1, "Activar límite global", st.useRate) { st.useRate = it }
+        text(c1, "Velocidad máxima por aparato (KB/s)", 12f, false, grey)
+        rateEdit = edit(c1, st.rateKb.toString(), "300", true)
+        text(c1, "Referencia: 300 KB/s = 0.30 MB/s · 500 KB/s = 0.50 MB/s · 1000 KB/s = 1 MB/s. El A12 como repetidor da unos 1.9 a 3.1 MB/s (1900 a 3100 KB/s) en total.", 11f, false, grey)
+
+        val c2 = card()
+        text(c2, "Interfaz del hotspot", 16f, true)
+        ifaceEdit = edit(c2, st.iface, "swlan0", false)
+        text(c2, "Normalmente swlan0 en el Galaxy A12.", 11f, false, grey)
+
+        val c3 = card()
+        text(c3, "Acerca de", 16f, true)
+        text(c3, "Root-tem v" + BuildConfig.VERSION_NAME + "\nRequiere root (Magisk). Los ajustes se guardan en /data/adb/roottem y el servicio en /data/adb/service.d/hotspot-filter.sh.", 12f, false, grey)
+    }
+
+    // ---------- acciones ----------
+
+    private fun apply() {
+        val kb = rateEdit.text.toString().trim().toIntOrNull()
+        if (kb == null || kb < 10 || kb > 100000) {
+            show(4); toast("Velocidad global no válida (10 a 100000 KB/s)"); return
+        }
+        val iface = ifaceEdit.text.toString().trim()
+        val vif = vifEdit.text.toString().trim()
+        val ifRe = Regex("^[A-Za-z0-9_.-]{2,15}$")
+        if (!ifRe.matches(iface)) { show(4); toast("Interfaz del hotspot no válida"); return }
+        if (!ifRe.matches(vif)) { show(3); toast("Interfaz de la VPN no válida"); return }
+        val port = portEdit.text.toString().trim().toIntOrNull()
+        if (port == null || port < 1 || port > 65535) { show(2); toast("Puerto no válido"); return }
+        val dir = aghEdit.text.toString().trim()
+        if (!Regex("^[A-Za-z0-9_./-]*$").matches(dir)) { show(2); toast("Ruta de AdGuard Home no válida"); return }
         st.rateKb = kb
         st.iface = iface
-        st.useRate = rateSwitch.isChecked
+        st.vpnIface = vif
+        st.redirPort = port
+        st.aghDir = dir
         val doIt = {
             toast("Aplicando...")
             thread {
-                val r = ScriptGen.applyCmd(this, st)
+                val r = ConfGen.applyAll(this, st)
                 runOnUiThread {
                     if (r.out.contains("OK")) {
                         st.dirty = false
-                        toast("Aplicado. Quedará activo también tras reiniciar.")
+                        toast("Aplicado. Queda activo también tras reiniciar.")
                     } else {
                         toast("Error: " + r.out.trim())
                     }
-                    refresh()
+                    refreshBanner()
+                    refreshStatus()
+                    if (cur == 1) loadState()
                 }
             }
             Unit
         }
-        if (st.macs().isEmpty()) {
+        if (st.devices().isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("Lista vacía")
                 .setMessage("Si aplicas el filtro sin ninguna MAC, nadie tendrá internet por el hotspot. ¿Continuar?")
@@ -411,40 +836,37 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun dialogText(title: String, body: String) {
+        val tv = TextView(this)
+        tv.text = body
+        tv.typeface = Typeface.MONOSPACE
+        tv.textSize = 11f
+        tv.setTextIsSelectable(true)
+        tv.setPadding(dp(16), dp(8), dp(16), dp(8))
+        val sv = ScrollView(this)
+        sv.addView(tv)
+        AlertDialog.Builder(this).setTitle(title).setView(sv).setPositiveButton("Cerrar", null).show()
+    }
+
     private fun showRules() {
-        val iface = st.iface
         thread {
-            val r = Root.runAsset(this, "show.sh", iface, 20)
-            runOnUiThread {
-                val tv = TextView(this)
-                tv.text = r.out.trim()
-                tv.typeface = Typeface.MONOSPACE
-                tv.textSize = 11f
-                tv.setTextIsSelectable(true)
-                tv.setPadding(dp(16), dp(8), dp(16), dp(8))
-                val sv = ScrollView(this)
-                sv.addView(tv)
-                AlertDialog.Builder(this)
-                    .setTitle("Reglas activas")
-                    .setView(sv)
-                    .setPositiveButton("Cerrar", null)
-                    .show()
-            }
+            val r = Root.runAsset(this, "show.sh")
+            runOnUiThread { dialogText("Reglas activas", r.out.trim()) }
         }
     }
 
     private fun confirmRemove() {
         AlertDialog.Builder(this)
             .setTitle("Quitar todo")
-            .setMessage("Se borran las reglas y el arranque automático. Cualquier aparato conectado tendrá internet sin filtro. La lista de MAC de la app se conserva.")
+            .setMessage("Se borran las reglas, el servicio y el arranque automático. Los aparatos tendrán internet sin filtro. Tus listas y ajustes de la app se conservan.")
             .setPositiveButton("Quitar") { _, _ ->
-                val iface = st.iface
                 thread {
-                    val r = Root.runAsset(this, "remove.sh", iface, 30)
+                    val r = Root.runAsset(this, "remove.sh")
                     runOnUiThread {
-                        toast(if (r.out.contains("OK")) "Filtro desactivado" else "Error: " + r.out.trim())
+                        toast(if (r.out.contains("OK")) "Filtros desactivados" else "Error: " + r.out.trim())
                         st.dirty = true
-                        refresh()
+                        refreshBanner()
+                        refreshStatus()
                     }
                 }
             }

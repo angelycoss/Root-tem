@@ -5,58 +5,113 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-/** Preferencias de la app: lista blanca, interfaz y límite. */
+/** Ajustes por aparato. rateKb 0 = límite global; quotaMb 0 = sin cuota. */
+class Dev(var name: String, var rateKb: Int, var quotaMb: Int)
+
 class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("roottem", Context.MODE_PRIVATE)
 
-    var iface: String
-        get() = p.getString("iface", "swlan0") ?: "swlan0"
-        set(v) { p.edit().putString("iface", v).apply() }
+    private fun s(k: String, d: String) = p.getString(k, d) ?: d
+    private fun put(k: String, v: String) = p.edit().putString(k, v).apply()
+    private fun b(k: String, d: Boolean) = p.getBoolean(k, d)
+    private fun putB(k: String, v: Boolean) = p.edit().putBoolean(k, v).apply()
 
+    var iface: String
+        get() = s("iface", "swlan0")
+        set(v) = put("iface", v)
     var rateKb: Int
         get() = p.getInt("rateKb", 300)
-        set(v) { p.edit().putInt("rateKb", v).apply() }
-
+        set(v) = p.edit().putInt("rateKb", v).apply()
     var useRate: Boolean
-        get() = p.getBoolean("useRate", true)
-        set(v) { p.edit().putBoolean("useRate", v).apply() }
-
+        get() = b("useRate", true)
+        set(v) = putB("useRate", v)
     var dirty: Boolean
-        get() = p.getBoolean("dirty", false)
-        set(v) { p.edit().putBoolean("dirty", v).apply() }
+        get() = b("dirty", false)
+        set(v) = putB("dirty", v)
 
-    fun macs(): LinkedHashMap<String, String> {
-        val m = LinkedHashMap<String, String>()
-        for (line in (p.getString("macs", "") ?: "").split("\n")) {
+    // Dominios
+    var dnsBlock: Boolean
+        get() = b("dnsBlock", true)
+        set(v) = putB("dnsBlock", v)
+    var blockDot: Boolean
+        get() = b("blockDot", false)
+        set(v) = putB("blockDot", v)
+    var redirDns: Boolean
+        get() = b("redirDns", false)
+        set(v) = putB("redirDns", v)
+    var redirPort: Int
+        get() = p.getInt("redirPort", 5353)
+        set(v) = p.edit().putInt("redirPort", v).apply()
+    var aghAuto: Boolean
+        get() = b("aghAuto", false)
+        set(v) = putB("aghAuto", v)
+    var aghDir: String
+        get() = s("aghDir", "/data/data/com.termux/files/home/AdGuardHome")
+        set(v) = put("aghDir", v)
+
+    // VPN
+    var vpnOn: Boolean
+        get() = b("vpnOn", false)
+        set(v) = putB("vpnOn", v)
+    var vpnIface: String
+        get() = s("vpnIface", "tun0")
+        set(v) = put("vpnIface", v)
+    var vpnKill: Boolean
+        get() = b("vpnKill", true)
+        set(v) = putB("vpnKill", v)
+
+    fun domains(): LinkedHashSet<String> {
+        val r = LinkedHashSet<String>()
+        for (l in s("domains", "").split("\n")) if (l.isNotBlank()) r.add(l.trim())
+        return r
+    }
+
+    fun saveDomains(d: Collection<String>) = put("domains", d.joinToString("\n"))
+
+    fun devices(): LinkedHashMap<String, Dev> {
+        val m = LinkedHashMap<String, Dev>()
+        for (line in s("macs", "").split("\n")) {
             if (line.isBlank()) continue
-            val i = line.indexOf('|')
-            if (i < 0) m[line] = "" else m[line.substring(0, i)] = line.substring(i + 1)
+            val a = line.split("|")
+            m[a[0]] = Dev(
+                a.getOrElse(1) { "" },
+                a.getOrElse(2) { "0" }.toIntOrNull() ?: 0,
+                a.getOrElse(3) { "0" }.toIntOrNull() ?: 0
+            )
         }
         return m
     }
 
-    fun saveMacs(m: Map<String, String>) {
-        val text = m.entries.joinToString("\n") {
-            it.key + "|" + it.value.replace("\n", " ").replace("|", "/")
+    fun saveDevices(m: Map<String, Dev>) {
+        val t = m.entries.joinToString("\n") {
+            it.key + "|" + it.value.name.replace("\n", " ").replace("|", "/") + "|" + it.value.rateKb + "|" + it.value.quotaMb
         }
-        p.edit().putString("macs", text).apply()
+        put("macs", t)
     }
 }
 
 object Mac {
     private val re = Regex("^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
-    /** Devuelve la MAC en minúsculas con ":" o null si no es válida. */
     fun norm(s: String): String? {
         val t = s.trim().lowercase().replace('-', ':')
         return if (re.matches(t)) t else null
     }
 
-    /** MAC aleatoria/administrada localmente (bit 2 del primer byte). */
-    fun isRandom(mac: String): Boolean {
-        val first = mac.substring(0, 2).toInt(16)
-        return (first and 0x02) != 0
+    fun isRandom(mac: String): Boolean = (mac.substring(0, 2).toInt(16) and 0x02) != 0
+}
+
+object Fmt {
+    fun bytes(b: Long): String = when {
+        b >= 1073741824L -> String.format("%.2f GB", b / 1073741824.0)
+        b >= 1048576L -> String.format("%.1f MB", b / 1048576.0)
+        b >= 1024L -> (b / 1024).toString() + " KB"
+        else -> b.toString() + " B"
     }
+
+    fun rate(kb: Int): String = kb.toString() + " KB/s (" + String.format("%.2f", kb / 1000.0) + " MB/s)"
+
+    fun quota(mb: Int): String = if (mb >= 1024) String.format("%.2f GB", mb / 1024.0) else mb.toString() + " MB"
 }
 
 object Root {
@@ -84,38 +139,44 @@ object Root {
         }
     }
 
-    /** Copia un asset a la caché y devuelve su ruta. */
     fun asset(ctx: Context, name: String): String {
         val f = File(ctx.cacheDir, name)
         ctx.assets.open(name).use { i -> f.outputStream().use { o -> i.copyTo(o) } }
         return f.absolutePath
     }
 
-    fun runAsset(ctx: Context, name: String, arg: String = "", timeoutSec: Long = 30): Res {
+    fun runAsset(ctx: Context, name: String, vararg args: String): Res {
         val path = asset(ctx, name)
-        val a = if (arg.isEmpty()) "" else " '" + arg.replace("'", "") + "'"
-        return run("sh '" + path + "'" + a, timeoutSec)
+        val a = args.joinToString("") { " '" + it.replace("'", "") + "'" }
+        return run("sh '" + path + "'" + a, 30)
     }
 }
 
-/** Genera el script permanente a partir de la plantilla. */
-object ScriptGen {
-    fun build(ctx: Context, st: Store): String {
-        val tpl = ctx.assets.open("hotspot-filter.tpl").bufferedReader().use { it.readText() }
-        val kb = st.rateKb
-        return tpl
-            .replace("@VERSION@", BuildConfig.VERSION_NAME)
-            .replace("@MACS@", st.macs().keys.joinToString(" "))
-            .replace("@IF@", st.iface)
-            .replace("@RATE@", kb.toString() + "kb/s")
-            .replace("@BURST@", kb.toString() + "kb")
-            .replace("@USE_RATE@", if (st.useRate) "1" else "0")
-    }
-
-    fun applyCmd(ctx: Context, st: Store): Root.Res {
-        val gen = File(ctx.cacheDir, "gen.sh")
-        gen.writeText(build(ctx, st))
+/** Escribe los archivos de configuración que lee el servicio del teléfono. */
+object ConfGen {
+    fun applyAll(ctx: Context, st: Store): Root.Res {
+        val dir = ctx.cacheDir
+        File(dir, "settings.conf").writeText(
+            "IF='" + st.iface + "'\n" +
+                "USE_RATE=" + (if (st.useRate) 1 else 0) + "\n" +
+                "RATE=" + st.rateKb + "\n" +
+                "VPN_ON=" + (if (st.vpnOn) 1 else 0) + "\n" +
+                "VIF='" + st.vpnIface + "'\n" +
+                "VPN_KILL=" + (if (st.vpnKill) 1 else 0) + "\n" +
+                "VPN_TABLE=200\n" +
+                "DNS_BLOCK=" + (if (st.dnsBlock) 1 else 0) + "\n" +
+                "BLOCK_DOT=" + (if (st.blockDot) 1 else 0) + "\n" +
+                "REDIR_DNS=" + (if (st.redirDns) 1 else 0) + "\n" +
+                "REDIR_PORT=" + st.redirPort + "\n" +
+                "AGH_AUTO=" + (if (st.aghAuto) 1 else 0) + "\n" +
+                "AGH_DIR='" + st.aghDir + "'\n"
+        )
+        File(dir, "devices.conf").writeText(
+            st.devices().entries.joinToString("") { it.key + " " + it.value.rateKb + " " + it.value.quotaMb + "\n" }
+        )
+        File(dir, "domains.conf").writeText(st.domains().joinToString("") { it + "\n" })
+        Root.asset(ctx, "hotspot-filter.sh")
         val apply = Root.asset(ctx, "apply.sh")
-        return Root.run("sh '" + apply + "' '" + gen.absolutePath + "'", 40)
+        return Root.run("sh '" + apply + "' '" + dir.absolutePath + "'", 45)
     }
 }

@@ -1,12 +1,21 @@
 #!/system/bin/sh
-# $1 = interfaz del hotspot
-IF="$1"
+D=/data/adb/roottem
+IF=swlan0; VIF=tun0; VPN_TABLE=200
+[ -f "$D/settings.conf" ] && . "$D/settings.conf"
 pkill -f 'hotspot-[f]ilter'
 rm -f /data/adb/service.d/hotspot-filter.sh
-for T in iptables ip6tables; do
-  while $T -D FORWARD -i $IF -j HSFILTER 2>/dev/null; do :; done
-  while $T -D FORWARD -j HSRATE 2>/dev/null; do :; done
-  $T -F HSFILTER 2>/dev/null; $T -X HSFILTER 2>/dev/null
-  $T -F HSRATE 2>/dev/null; $T -X HSRATE 2>/dev/null
+for c in HSDNS HSVPN HSBLK HSRATE HSACC; do
+  while iptables -D FORWARD -j $c 2>/dev/null; do :; done
 done
+while iptables -D INPUT -j HSDNS 2>/dev/null; do :; done
+while iptables -t nat -D PREROUTING -j HSDNSNAT 2>/dev/null; do :; done
+while iptables -t nat -D POSTROUTING -o "$VIF" -j MASQUERADE 2>/dev/null; do :; done
+for T in iptables ip6tables; do
+  while $T -D FORWARD -i "$IF" -j HSFILTER 2>/dev/null; do :; done
+  $T -F HSFILTER 2>/dev/null; $T -X HSFILTER 2>/dev/null
+done
+for c in HSDNS HSVPN HSBLK HSRATE HSACC; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
+iptables -t nat -F HSDNSNAT 2>/dev/null; iptables -t nat -X HSDNSNAT 2>/dev/null
+ip rule show | grep -q "^5000:" && ip rule del pref 5000 2>/dev/null
+ip route flush table "$VPN_TABLE" 2>/dev/null
 echo OK

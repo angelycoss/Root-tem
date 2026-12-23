@@ -1,10 +1,12 @@
 #!/system/bin/sh
-echo "== HSFILTER (lista blanca) =="
-iptables -L HSFILTER -n -v 2>&1
+D=/data/adb/roottem
+for c in HSDNS HSVPN HSBLK HSFILTER HSRATE HSACC; do
+  echo "== $c =="
+  iptables -L $c -n -v 2>&1
+  echo
+done
+echo "== nat HSDNSNAT =="
+iptables -t nat -L HSDNSNAT -n -v 2>&1
 echo
-echo "== HSRATE (limite de velocidad) =="
-iptables -L HSRATE -n -v 2>&1
-echo
-echo "== Conectados =="
-IF="$1"
-ip neigh show dev $IF 2>&1
+echo "== Registro de errores =="
+tail -n 15 "$D/log" 2>&1
