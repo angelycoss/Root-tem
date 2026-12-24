@@ -859,7 +859,7 @@ class MainActivity : Activity() {
             val ic = DevIcon(this, k, k == initial)
             list.add(ic)
             ic.setOnClickListener {
-                for (x in list) { x.selected = x.kind == k; x.invalidate() }
+                for (x in list) { x.chosen = x.kind == k; x.invalidate() }
                 onSel(k)
             }
             col.addView(ic)

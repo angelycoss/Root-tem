@@ -104,7 +104,7 @@ class SpeedGraph(ctx: Context) : View(ctx) {
 }
 
 /** Icono de aparato dibujado por código: 0 móvil, 1 tablet, 2 TV, 3 PC, 4 otro. */
-class DevIcon(ctx: Context, var kind: Int, var selected: Boolean = false) : View(ctx) {
+class DevIcon(ctx: Context, var kind: Int, var chosen: Boolean = false) : View(ctx) {
     private val d = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -116,7 +116,7 @@ class DevIcon(ctx: Context, var kind: Int, var selected: Boolean = false) : View
 
     override fun onDraw(c: Canvas) {
         val s = width.toFloat()
-        fill.color = if (selected) Color.parseColor("#C8E6C9") else Color.parseColor("#ECEFEC")
+        fill.color = if (chosen) Color.parseColor("#C8E6C9") else Color.parseColor("#ECEFEC")
         c.drawRoundRect(RectF(0f, 0f, s, s), s / 2.5f, s / 2.5f, fill)
         line.color = Color.parseColor("#1B5E20")
         line.style = Paint.Style.STROKE
