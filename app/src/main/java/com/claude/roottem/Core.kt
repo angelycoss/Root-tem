@@ -14,7 +14,8 @@ class Dev(var name: String, var rateKb: Int, var quotaMb: Int) {
     var schedDays = 127        // bit 0 = lunes ... bit 6 = domingo
     var expiry = 0L            // epoch en segundos; 0 = sin vigencia
     var domains = ""           // dominios bloqueados solo para este aparato, separados por coma
-    var vpnBypass = true       // true = respeta la lista de exclusión de la VPN
+    var vpnMode = 1            // 1 = VPN con lista de exclusión, 0 = todo por la VPN, 2 = sin VPN (sale directo)
+    var icon = 0               // 0 móvil, 1 tablet, 2 TV, 3 PC, 4 otro
 }
 
 class Store(ctx: Context) {
@@ -60,6 +61,18 @@ class Store(ctx: Context) {
 
     fun saveAllowDomains(d: Collection<String>) = put("allowDomains", d.joinToString("\n"))
 
+    var trafficLog: Boolean
+        get() = b("trafficLog", false)
+        set(v) = putB("trafficLog", v)
+    var trafUp: String
+        get() = s("trafUp", "1.1.1.1")
+        set(v) = put("trafUp", v)
+    var meterOn: Boolean
+        get() = b("meterOn", true)
+        set(v) = putB("meterOn", v)
+    var meterSrc: Int
+        get() = p.getInt("meterSrc", 0)
+        set(v) = p.edit().putInt("meterSrc", v).apply()
     var strict: Boolean
         get() = b("strict", false)
         set(v) = putB("strict", v)
@@ -75,6 +88,18 @@ class Store(ctx: Context) {
         for (l in s("bypass", "").split("\n")) if (l.isNotBlank()) r.add(l.trim())
         return r
     }
+
+    /** Dominios con velocidad reducida: "dominio|KB/s" por línea. */
+    fun slowList(): LinkedHashMap<String, Int> {
+        val r = LinkedHashMap<String, Int>()
+        for (l in s("slow", "").split("\n")) {
+            val a = l.split("|")
+            if (a.size == 2) r[a[0].trim()] = a[1].trim().toIntOrNull() ?: continue
+        }
+        return r
+    }
+
+    fun saveSlow(m: Map<String, Int>) = put("slow", m.entries.joinToString("\n") { it.key + "|" + it.value })
 
     fun saveBypass(d: Collection<String>) = put("bypass", d.joinToString("\n"))
 
@@ -134,7 +159,8 @@ class Store(ctx: Context) {
             d.schedDays = a.getOrElse(8) { "127" }.toIntOrNull() ?: 127
             d.expiry = a.getOrElse(9) { "0" }.toLongOrNull() ?: 0L
             d.domains = a.getOrElse(10) { "" }
-            d.vpnBypass = a.getOrElse(11) { "1" } != "0"
+            d.vpnMode = a.getOrElse(11) { "1" }.toIntOrNull() ?: 1
+            d.icon = a.getOrElse(12) { "0" }.toIntOrNull() ?: 0
             m[a[0]] = d
         }
         return m
@@ -144,7 +170,7 @@ class Store(ctx: Context) {
         val t = m.entries.joinToString("\n") {
             it.key + "|" + it.value.name.replace("\n", " ").replace("|", "/") + "|" + it.value.rateKb + "|" + it.value.quotaMb +
                 "|" + (if (it.value.enabled) 1 else 0) + "|" + it.value.schedMode + "|" + it.value.schedStart +
-                "|" + it.value.schedEnd + "|" + it.value.schedDays + "|" + it.value.expiry + "|" + it.value.domains + "|" + (if (it.value.vpnBypass) 1 else 0)
+                "|" + it.value.schedEnd + "|" + it.value.schedDays + "|" + it.value.expiry + "|" + it.value.domains + "|" + it.value.vpnMode + "|" + it.value.icon
         }
         put("macs", t)
     }
@@ -251,6 +277,9 @@ object ConfGen {
                 "BLOCK_DOT=" + (if (st.blockDot) 1 else 0) + "\n" +
                 "REDIR_DNS=" + (if (st.redirDns) 1 else 0) + "\n" +
                 "REDIR_PORT=" + st.redirPort + "\n" +
+                "TRAFFIC_LOG=" + (if (st.trafficLog) 1 else 0) + "\n" +
+                "TRAF_PORT=5354\n" +
+                "TRAF_UP='" + st.trafUp + "'\n" +
                 "STRICT=" + (if (st.strict) 1 else 0) + "\n" +
                 "SCHED_ON=" + (if (st.schedOn) 1 else 0) + "\n" +
                 "SCHED_START=" + st.schedStart + "\n" +
@@ -263,7 +292,7 @@ object ConfGen {
             st.devices().entries.joinToString("") {
                 val v = it.value
                 it.key + " " + v.rateKb + " " + v.quotaMb + " " + (if (v.enabled) 1 else 0) + " " + v.schedMode + " " +
-                    v.schedStart + " " + v.schedEnd + " " + v.schedDays + " " + v.expiry + " " + (if (v.vpnBypass) 1 else 0) + "\n"
+                    v.schedStart + " " + v.schedEnd + " " + v.schedDays + " " + v.expiry + " " + v.vpnMode + "\n"
             }
         )
         File(dir, "devdom.conf").writeText(
@@ -272,11 +301,58 @@ object ConfGen {
             }
         )
         File(dir, "bypass.conf").writeText(st.bypassList().joinToString("") { it + "\n" })
+        File(dir, "slow.conf").writeText(st.slowList().entries.joinToString("") { it.key + " " + it.value + "\n" })
+        File(dir, "slowd.conf").writeText(st.slowList().keys.joinToString("") { it + "\n" })
         File(dir, "allow.conf").writeText(st.allowDomains().joinToString("") { it + "\n" })
         File(dir, "domains.conf").writeText(st.domains().joinToString("") { it + "\n" })
         Root.asset(ctx, "hotspot-filter.sh")
         Root.asset(ctx, "kick.sh")
         val apply = Root.asset(ctx, "apply.sh")
         return Root.run("sh '" + apply + "' '" + dir.absolutePath + "'", 45)
+    }
+}
+
+/** Shell de root persistente (para consultas rápidas y repetidas, como el medidor). */
+object RootShell {
+    private var proc: Process? = null
+    private var out: java.io.OutputStreamWriter? = null
+    private var inp: java.io.BufferedReader? = null
+
+    @Synchronized
+    private fun reset() {
+        try { proc?.destroy() } catch (e: Exception) { }
+        proc = null
+        out = null
+        inp = null
+    }
+
+    @Synchronized
+    fun exec(cmd: String): String? {
+        return try {
+            if (proc == null) {
+                val p = ProcessBuilder("su").redirectErrorStream(true).start()
+                proc = p
+                out = java.io.OutputStreamWriter(p.outputStream)
+                inp = java.io.BufferedReader(java.io.InputStreamReader(p.inputStream))
+            }
+            val o = out!!
+            val i = inp!!
+            o.write(cmd + "\necho __RT_END__\n")
+            o.flush()
+            val sb = StringBuilder()
+            while (true) {
+                val l = i.readLine()
+                if (l == null) {
+                    reset()
+                    return null
+                }
+                if (l == "__RT_END__") break
+                sb.append(l).append('\n')
+            }
+            sb.toString()
+        } catch (e: Exception) {
+            reset()
+            null
+        }
     }
 }

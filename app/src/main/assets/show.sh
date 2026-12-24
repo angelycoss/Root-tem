@@ -1,6 +1,6 @@
 #!/system/bin/sh
 D=/data/adb/roottem
-for c in HSDNS HSVPN HSBLK HSFILTER HSRATE HSACC HSVPNA HSIN; do
+for c in HSDNS HSVPN HSBLK HSFILTER HSRATE HSSLOW HSACC HSDOM HSVPNA HSIN; do
   echo "== $c =="
   iptables -L $c -n -v 2>&1
   echo

@@ -17,3 +17,5 @@ iptables -N HSTEST2 2>/dev/null; iptables -F HSTEST2
 iptables -A HSTEST2 -m string --algo bm --hex-string '|00|' -j DROP 2>/dev/null && echo STR=1 || echo STR=0
 iptables -F HSTEST2; iptables -X HSTEST2 2>/dev/null
 iptables -S HSDNS 2>/dev/null | grep -c string | sed 's/^/DNSR=/'
+B=$(cat "$D/daemon.beat" 2>/dev/null)
+[ -n "$B" ] && [ $(( $(date +%s) - B )) -lt 30 ] && echo DAEMON=1 || echo DAEMON=0

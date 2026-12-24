@@ -2,7 +2,15 @@ package com.claude.roottem
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.CheckBox
+import android.widget.Spinner
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -43,6 +51,27 @@ class MainActivity : Activity() {
     private lateinit var portEdit: EditText
     private lateinit var aghEdit: EditText
     private lateinit var vifEdit: EditText
+    private lateinit var slowBox: LinearLayout
+    private lateinit var ipBox: LinearLayout
+    private lateinit var trafBox: LinearLayout
+    private lateinit var trafStatus: TextView
+    private lateinit var trafUpEdit: EditText
+    private lateinit var trafDevSp: Spinner
+    private lateinit var trafPerSp: Spinner
+    private lateinit var trafGroup: CheckBox
+    private lateinit var graph: SpeedGraph
+    private lateinit var netDot: View
+    private lateinit var netLabel: TextView
+    private val srcBtns = ArrayList<Button>()
+    private var cbOk: Boolean? = null
+    private var pingOk: Boolean? = null
+    private var lastRx = -1L
+    private var lastTx = -1L
+    private var lastT = 0L
+    private var sampling = false
+    private class TRow(val day: String, val mac: String, val domain: String, val up: Long, val down: Long, val q: Long)
+    private var trafRows = ArrayList<TRow>()
+    private var trafMacs = ArrayList<String>()
     private val pages = ArrayList<LinearLayout>()
     private val tabs = ArrayList<Button>()
     private var cur = 0
@@ -66,7 +95,53 @@ class MainActivity : Activity() {
     private val ticker = object : Runnable {
         override fun run() {
             if (cur == 1) loadState()
+            netCheck()
             h.postDelayed(this, 6000)
+        }
+    }
+
+    private val meterTick = object : Runnable {
+        override fun run() {
+            if (cur == 0 && st.meterOn) sample()
+            h.postDelayed(this, 1000)
+        }
+    }
+
+    // ---------- círculo de internet ----------
+
+    private fun updateDot() {
+        val ok = cbOk == true || pingOk == true
+        val known = cbOk != null || pingOk != null
+        val g = GradientDrawable()
+        g.shape = GradientDrawable.OVAL
+        g.setColor(if (!known) grey else if (ok) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+        netDot.background = g
+        netLabel.text = if (!known) "Comprobando" else if (ok) "Con internet" else "Sin internet"
+    }
+
+    private fun netCheck() {
+        if (cbOk == true) { pingOk = null; updateDot(); return }
+        thread {
+            val r = RootShell.exec("ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 && echo OK")
+            if (r != null) pingOk = r.contains("OK")
+            runOnUiThread { updateDot() }
+        }
+    }
+
+    private fun watchNet() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(n: Network, c: NetworkCapabilities) {
+                    cbOk = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    runOnUiThread { updateDot() }
+                }
+                override fun onLost(n: Network) {
+                    cbOk = false
+                    runOnUiThread { updateDot(); netCheck() }
+                }
+            })
+        } catch (e: Exception) {
         }
     }
 
@@ -85,7 +160,19 @@ class MainActivity : Activity() {
         title.textSize = 24f
         title.setTypeface(null, Typeface.BOLD)
         title.setTextColor(green)
-        head.addView(title)
+        val trow = LinearLayout(this)
+        trow.orientation = LinearLayout.HORIZONTAL
+        trow.gravity = Gravity.CENTER_VERTICAL
+        trow.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        netDot = View(this)
+        trow.addView(netDot, LinearLayout.LayoutParams(dp(22), dp(22)))
+        netLabel = TextView(this)
+        netLabel.textSize = 12f
+        netLabel.setTextColor(grey)
+        netLabel.setPadding(dp(6), 0, 0, 0)
+        trow.addView(netLabel)
+        head.addView(trow)
+        updateDot()
         text(head, "Control del hotspot · v" + BuildConfig.VERSION_NAME, 12f, false, grey)
         outer.addView(head)
 
@@ -96,7 +183,7 @@ class MainActivity : Activity() {
         hs.isHorizontalScrollBarEnabled = false
         hs.addView(tabRow)
         outer.addView(hs)
-        val names = listOf("Inicio", "Dispositivos", "Dominios", "VPN", "Ajustes")
+        val names = listOf("Inicio", "Dispositivos", "Tráfico", "Dominios", "VPN", "Ajustes")
         for (i in names.indices) {
             val t = Button(this)
             t.text = names[i]
@@ -125,20 +212,25 @@ class MainActivity : Activity() {
 
         newPage(); buildHome()
         newPage(); buildDevices()
+        newPage(); buildTraffic()
         newPage(); buildDomains()
         newPage(); buildVpn()
         newPage(); buildSettings()
         show(0)
+        watchNet()
+        netCheck()
     }
 
     override fun onResume() {
         super.onResume()
         h.postDelayed(ticker, 6000)
+        h.postDelayed(meterTick, 1000)
     }
 
     override fun onPause() {
         super.onPause()
         h.removeCallbacks(ticker)
+        h.removeCallbacks(meterTick)
     }
 
     private fun newPage() {
@@ -160,10 +252,11 @@ class MainActivity : Activity() {
         }
         scroll.scrollTo(0, 0)
         when (i) {
-            0 -> refreshStatus()
+            0 -> { refreshStatus(); if (ipBox.childCount == 0) refreshIp() }
             1 -> loadState()
-            2 -> { renderDomains(); refreshStatus() }
-            3 -> refreshStatus()
+            2 -> loadTraffic()
+            3 -> { renderDomains(); refreshStatus() }
+            4 -> refreshStatus()
         }
         refreshBanner()
     }
@@ -298,6 +391,47 @@ class MainActivity : Activity() {
         c1.addView(statusBox)
         c1.addView(btn("Actualizar estado", false) { refreshStatus() })
 
+        val cip = card()
+        text(cip, "IP de Internet y ubicación", 16f, true)
+        ipBox = LinearLayout(this)
+        ipBox.orientation = LinearLayout.VERTICAL
+        cip.addView(ipBox)
+        cip.addView(btn("Actualizar IP", false) { refreshIp() })
+
+        val cmt = card()
+        text(cmt, "Medidor de velocidad", 16f, true)
+        val msw = Switch(this)
+        msw.text = "Mostrar el medidor"
+        msw.isChecked = st.meterOn
+        cmt.addView(msw)
+        graph = SpeedGraph(this)
+        val glp = LinearLayout.LayoutParams(-1, -2)
+        glp.topMargin = dp(8)
+        graph.layoutParams = glp
+        graph.visibility = if (st.meterOn) View.VISIBLE else View.GONE
+        cmt.addView(graph)
+        val srcRow = LinearLayout(this)
+        srcRow.orientation = LinearLayout.HORIZONTAL
+        val srcNames = listOf("Hotspot", "Internet del A12", "VPN")
+        for (i in srcNames.indices) {
+            val b = small(srcNames[i], green) {
+                st.meterSrc = i
+                lastRx = -1L
+                graph.clear()
+                paintSrc()
+            }
+            srcBtns.add(b)
+            srcRow.addView(b)
+        }
+        cmt.addView(srcRow)
+        text(cmt, "Hotspot: lo que mueven todos tus aparatos juntos. Internet del A12: la conexión con el Starlink. Bajada en naranja, subida en azul.", 11f, false, grey)
+        msw.setOnCheckedChangeListener { _, v ->
+            st.meterOn = v
+            graph.visibility = if (v) View.VISIBLE else View.GONE
+            lastRx = -1L
+        }
+        paintSrc()
+
         val c2 = card()
         text(c2, "Cómo se usa", 16f, true)
         text(c2, "1. Dispositivos: añade las MAC permitidas, pon límites de velocidad y de datos.\n" +
@@ -309,6 +443,101 @@ class MainActivity : Activity() {
         text(c3, "Herramientas", 16f, true)
         c3.addView(btn("Ver reglas activas y contadores", false) { showRules() })
         c3.addView(btn("Quitar todo (desactivar filtros)", false) { confirmRemove() })
+    }
+
+    private fun paintSrc() {
+        for (i in srcBtns.indices) {
+            srcBtns[i].setTextColor(if (st.meterSrc == i) Color.WHITE else green)
+            val g = GradientDrawable()
+            g.cornerRadius = dp(10).toFloat()
+            g.setColor(if (st.meterSrc == i) green else Color.TRANSPARENT)
+            srcBtns[i].background = g
+        }
+    }
+
+    private fun sample() {
+        if (sampling) return
+        sampling = true
+        val src = st.meterSrc
+        val want = when (src) { 0 -> st.iface; 1 -> "wlan0"; else -> st.vpnIface }
+        thread {
+            var rx = -1L
+            var tx = -1L
+            try {
+                val out = RootShell.exec("cat /proc/net/dev")
+                if (out != null) {
+                    for (l in out.lines()) {
+                        val i = l.indexOf(':')
+                        if (i < 0 || l.substring(0, i).trim() != want) continue
+                        val f = l.substring(i + 1).trim().split(Regex("\\s+"))
+                        if (f.size >= 9) { rx = f[0].toLongOrNull() ?: -1L; tx = f[8].toLongOrNull() ?: -1L }
+                    }
+                }
+            } catch (e: Exception) {
+            }
+            val now = System.currentTimeMillis()
+            runOnUiThread {
+                sampling = false
+                if (rx < 0 || src != st.meterSrc) { graph.push(0.0, 0.0); lastRx = -1L; return@runOnUiThread }
+                if (lastRx >= 0 && now > lastT) {
+                    val dt = (now - lastT) / 1000.0
+                    val dr = Math.max(0L, rx - lastRx) / dt
+                    val dtx = Math.max(0L, tx - lastTx) / dt
+                    if (src == 0) graph.push(dtx, dr) else graph.push(dr, dtx)
+                }
+                lastRx = rx; lastTx = tx; lastT = now
+            }
+        }
+    }
+
+    private fun ipInfo(bind: String?): org.json.JSONObject? {
+        return try {
+            val so = java.net.Socket()
+            if (bind != null) so.bind(java.net.InetSocketAddress(java.net.InetAddress.getByName(bind), 0))
+            so.connect(java.net.InetSocketAddress("ip-api.com", 80), 7000)
+            so.soTimeout = 7000
+            so.getOutputStream().write("GET /json/?fields=status,country,regionName,city,isp,query HTTP/1.0\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n".toByteArray())
+            val txt = so.getInputStream().readBytes().toString(Charsets.UTF_8)
+            so.close()
+            val i = txt.indexOf("\r\n\r\n")
+            if (i < 0) null else org.json.JSONObject(txt.substring(i + 4)).takeIf { it.optString("status") == "success" }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun ipLine(j: org.json.JSONObject?): String =
+        if (j == null) "no se pudo obtener"
+        else j.optString("query") + "\n" + listOf(j.optString("city"), j.optString("regionName"), j.optString("country")).filter { it.isNotBlank() }.joinToString(", ") +
+            (if (j.optString("isp").isNotBlank()) "\n" + j.optString("isp") else "")
+
+    private fun refreshIp() {
+        ipBox.removeAllViews()
+        text(ipBox, "Consultando...", 13f, false, grey)
+        val vpn = st.vpnOn
+        val iface = st.iface
+        thread {
+            val a = ipInfo(null)
+            var hot: org.json.JSONObject? = a
+            var hotNote = "sale por la misma conexión que el A12"
+            if (vpn && Regex("^[A-Za-z0-9_.-]{2,15}$").matches(iface)) {
+                hotNote = "sale por la VPN (medición experimental)"
+                val r = Root.run("HS=$(ip -4 addr show " + iface + " | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2); [ -n \"\$HS\" ] && ip rule add from \$HS lookup 200 pref 4971 && echo HS=\$HS")
+                val hs = r.out.lines().firstOrNull { it.startsWith("HS=") }?.substring(3)?.trim()
+                hot = if (hs != null) ipInfo(hs) else null
+                Root.run("ip rule del pref 4971")
+            }
+            runOnUiThread {
+                ipBox.removeAllViews()
+                text(ipBox, "IP de Internet del A12 (Starlink)", 12f, true, green)
+                text(ipBox, ipLine(a), 13f)
+                val t = text(ipBox, "IP por la que salen los aparatos del hotspot", 12f, true, green)
+                t.setPadding(0, dp(8), 0, 0)
+                text(ipBox, ipLine(hot), 13f)
+                text(ipBox, hotNote + (if (vpn) ". Los aparatos marcados \"Sin VPN\" salen con la IP de Starlink." else ""), 11f, false, grey)
+                text(ipBox, "La ubicación sale de una base de datos pública y puede ser aproximada.", 11f, false, grey)
+            }
+        }
     }
 
     private fun refreshStatus() {
@@ -347,6 +576,7 @@ class MainActivity : Activity() {
                 dot(statusBox, "VPN (" + vif + ")", if (kv["VUP"] == "1") true else null, if (kv["VUP"] == "1") "interfaz activa" else "interfaz no encontrada")
                 if (st.vpnOn) dot(statusBox, "Hotspot por la VPN", kv["VRT"] == "1", if (kv["VRT"] == "1") "ruta activa" else "ruta no activa")
                 dot(statusBox, "IPv6", if (kv["V6"] == "1") true else null, if (kv["V6"] == "1") "filtrado también" else "no disponible")
+                if (st.trafficLog) dot(statusBox, "Registro de tráfico", if (kv["DAEMON"] == "1") true else null, if (kv["DAEMON"] == "1") "en marcha" else "esperando (aplica los cambios)")
             }
         }
     }
@@ -446,6 +676,11 @@ class MainActivity : Activity() {
             val top = LinearLayout(this)
             top.orientation = LinearLayout.HORIZONTAL
             top.gravity = Gravity.CENTER_VERTICAL
+            val ic = DevIcon(this, d.icon)
+            ic.setOnClickListener { pickIcon(mac) }
+            val iclp = LinearLayout.LayoutParams(dp(44), dp(44))
+            iclp.rightMargin = dp(10)
+            top.addView(ic, iclp)
             val nameTv = TextView(this)
             val det = names[mac]
             nameTv.text = if (d.name.isNotEmpty()) d.name else if (det != null) Fmt.pretty(det) + " (detectado)" else "Sin nombre"
@@ -488,6 +723,7 @@ class MainActivity : Activity() {
             text(box, "Datos del plan: " + (if (d.quotaMb > 0) Fmt.bytes(us.first + us.second) + " de " + Fmt.quota(d.quotaMb) else "sin cuota"), 12f, false, grey)
             text(box, "Vigencia: " + expiryText(d.expiry), 12f, false, grey)
             text(box, "Horario: " + schedText(d), 12f, false, grey)
+            text(box, "VPN: " + when (d.vpnMode) { 2 -> "sin VPN (sale directo por Starlink)"; 0 -> "todo por la VPN, sin exclusiones"; else -> "por la VPN con lista de exclusión" }, 12f, false, if (d.vpnMode == 2) orange else grey)
             val nd = d.domains.split(",").count { it.isNotBlank() }
             text(box, "Dominios bloqueados solo para él: " + nd, 12f, false, grey)
             val row1 = LinearLayout(this)
@@ -521,6 +757,12 @@ class MainActivity : Activity() {
             val ok = devs.containsKey(n.mac)
             val det = names[n.mac]
             val name = devs[n.mac]?.name?.takeIf { it.isNotEmpty() } ?: (if (det != null) Fmt.pretty(det) else "")
+            if (ok) {
+                val ic = DevIcon(this, devs[n.mac]?.icon ?: 0)
+                val iclp = LinearLayout.LayoutParams(dp(44), dp(44))
+                iclp.rightMargin = dp(10)
+                row.addView(ic, iclp)
+            }
             val col = LinearLayout(this)
             col.orientation = LinearLayout.VERTICAL
             text(col, n.ip + (if (name.isNotEmpty()) "  ·  " + name else ""), 14f, true)
@@ -564,10 +806,16 @@ class MainActivity : Activity() {
         e3.inputType = InputType.TYPE_CLASS_NUMBER
         if (d0.rateKb > 0) e3.setText(d0.rateKb.toString())
         box.addView(e3)
-        val cb = android.widget.CheckBox(this)
-        cb.text = "Aplicar la lista de exclusión de la VPN"
-        cb.isChecked = d0.vpnBypass
-        box.addView(cb)
+        text(box, "Icono del aparato", 12f, false, grey).setPadding(0, dp(10), 0, 0)
+        var iconSel = d0.icon
+        box.addView(iconRow(iconSel) { iconSel = it })
+        text(box, "Uso de la VPN", 12f, false, grey).setPadding(0, dp(10), 0, 0)
+        val vsp = Spinner(this)
+        vsp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("Por la VPN, con lista de exclusión", "Todo por la VPN, sin exclusiones", "Sin VPN: sale directo por Starlink"))
+        vsp.setSelection(when (d0.vpnMode) { 0 -> 1; 2 -> 2; else -> 0 })
+        box.addView(vsp)
+        text(box, "\"Sin VPN\" da permiso a este aparato de usar internet sin pasar por la VPN (solo importa si la VPN del hotspot está activa). Su tráfico no va cifrado por la VPN.", 11f, false, grey)
         text(box, "1000 KB/s = 1 MB/s. Los datos del plan y la vigencia se cambian en \"Plan y datos\".", 11f, false, grey)
         val sv = ScrollView(this)
         sv.addView(box)
@@ -586,7 +834,8 @@ class MainActivity : Activity() {
                     val old = m[mac] ?: d0
                     old.name = e2.text.toString().trim()
                     old.rateKb = rate
-                    old.vpnBypass = cb.isChecked
+                    old.vpnMode = when (vsp.selectedItemPosition) { 1 -> 0; 2 -> 2; else -> 1 }
+                    old.icon = iconSel
                     m[mac] = old
                     st.saveDevices(m)
                     markDirty()
@@ -596,6 +845,44 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancelar", null)
             .show()
+    }
+
+    private fun iconRow(initial: Int, onSel: (Int) -> Unit): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        val list = ArrayList<DevIcon>()
+        for (k in 0..4) {
+            val col = LinearLayout(this)
+            col.orientation = LinearLayout.VERTICAL
+            col.gravity = Gravity.CENTER_HORIZONTAL
+            col.setPadding(dp(3), dp(4), dp(3), 0)
+            val ic = DevIcon(this, k, k == initial)
+            list.add(ic)
+            ic.setOnClickListener {
+                for (x in list) { x.selected = x.kind == k; x.invalidate() }
+                onSel(k)
+            }
+            col.addView(ic)
+            text(col, DevIcon.names[k], 10f, false, grey)
+            row.addView(col)
+        }
+        return row
+    }
+
+    private fun pickIcon(mac: String) {
+        val m = st.devices()
+        val d = m[mac] ?: return
+        var sel = d.icon
+        val box = LinearLayout(this)
+        box.setPadding(dp(16), dp(12), dp(16), 0)
+        box.addView(iconRow(sel) { sel = it })
+        AlertDialog.Builder(this).setTitle("Icono del aparato").setView(box)
+            .setPositiveButton("Guardar") { _, _ ->
+                d.icon = sel
+                st.saveDevices(m)
+                renderDevices()
+            }
+            .setNegativeButton("Cancelar", null).show()
     }
 
     private fun kickDevice(mac: String, label: String) {
@@ -723,6 +1010,15 @@ class MainActivity : Activity() {
         cA.addView(btn("Pegar lista de dominios permitidos", false) { pasteDomains(1) })
         cA.addView(btn("Vaciar lista", false) { st.saveAllowDomains(emptyList()); markDirty(); renderDomains() })
         text(cA, "Cómo funciona: la app averigua las direcciones IP de cada dominio (y de su versión con www) cada 5 minutos y las deja pasar. Los sitios que usan muchas direcciones distintas (grandes redes de contenido) pueden cargar a medias; añade también los dominios auxiliares que use la página.", 11f, false, grey)
+        val cS = card()
+        text(cS, "Dominios con velocidad reducida", 16f, true)
+        text(cS, "Limita la velocidad de cada aparato solo cuando entra a estos dominios (por ejemplo, un sitio de vídeo). El resto de internet va a la velocidad normal. Se aplica en subida y en bajada, por aparato.", 12f, false, grey)
+        slowBox = LinearLayout(this)
+        slowBox.orientation = LinearLayout.VERTICAL
+        cS.addView(slowBox)
+        cS.addView(btn("Añadir dominio lento", true) { slowDialog() })
+        text(cS, "Como en los dominios permitidos, la app averigua las IP del dominio cada 5 minutos; los sitios con muchísimas direcciones se reducirán solo en parte.", 11f, false, grey)
+
         val c2 = card()
         text(c2, "Cierra las salidas", 16f, true)
         sw(c2, "Bloquear DNS privado (puerto 853)", st.blockDot) { st.blockDot = it }
@@ -746,6 +1042,58 @@ class MainActivity : Activity() {
         renderDomains()
     }
 
+    private fun renderSlow() {
+        slowBox.removeAllViews()
+        val m = st.slowList()
+        if (m.isEmpty()) {
+            text(slowBox, "Sin dominios lentos.", 13f, false, grey).setPadding(0, dp(8), 0, dp(4))
+            return
+        }
+        for ((d, kb) in m) {
+            val r = LinearLayout(this)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            val t = TextView(this)
+            t.text = d + "  ·  " + Fmt.rate(kb)
+            t.textSize = 14f
+            r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            val b = small("Quitar", red) {
+                val x = st.slowList(); x.remove(d); st.saveSlow(x)
+                markDirty(); renderSlow()
+            }
+            b.layoutParams = LinearLayout.LayoutParams(dp(90), dp(38))
+            r.addView(b)
+            slowBox.addView(r)
+        }
+    }
+
+    private fun slowDialog() {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val e1 = EditText(this)
+        e1.hint = "dominio (ej. youtube.com)"
+        e1.setSingleLine(true)
+        box.addView(e1)
+        val e2 = EditText(this)
+        e2.hint = "Velocidad máx. en KB/s (ej. 100)"
+        e2.inputType = InputType.TYPE_CLASS_NUMBER
+        box.addView(e2)
+        text(box, "100 KB/s = 0.10 MB/s · 1000 KB/s = 1 MB/s", 11f, false, grey)
+        AlertDialog.Builder(this).setTitle("Dominio lento").setView(box)
+            .setPositiveButton("Añadir") { _, _ ->
+                val d = cleanDomain(e1.text.toString())
+                val kb = e2.text.toString().trim().toIntOrNull()
+                if (d == null) toast("Dominio no válido")
+                else if (kb == null || kb < 5 || kb > 100000) toast("Velocidad no válida (5 a 100000 KB/s)")
+                else {
+                    val x = st.slowList(); x[d] = kb; st.saveSlow(x)
+                    markDirty(); renderSlow()
+                }
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
     private val domRe = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
     private fun cleanDomain(s: String): String? {
@@ -762,6 +1110,7 @@ class MainActivity : Activity() {
         renderDomList(allowBox, st.allowDomains(), "Ningún dominio permitido.") { d ->
             val x = st.allowDomains(); x.remove(d); st.saveAllowDomains(x)
         }
+        if (::slowBox.isInitialized) renderSlow()
         if (::bypassBox.isInitialized) {
             renderDomList(bypassBox, st.bypassList(), "Sin exclusiones: todo sale por la VPN.") { d ->
                 val x = st.bypassList(); x.remove(d); st.saveBypass(x)
@@ -1231,9 +1580,158 @@ class MainActivity : Activity() {
         cm.addView(maxEdit)
         cm.addView(btn("Aplicar máximo de dispositivos", false) { applyMaxClients() })
 
+        val cn = card()
+        text(cn, "Red del hotspot (puerta de enlace y rango)", 16f, true)
+        text(cn, "Aquí puedes ver la IP del A12 en el hotspot (la puerta de enlace) y el rango que reparte. Cambiarlos o fijar una IP por aparato no es posible desde root en el Android 12 del A12: el servidor DHCP es del sistema y no tiene ajustes. Por eso esta versión solo lo muestra.", 12f, false, grey)
+        cn.addView(btn("Ver red del hotspot", false) {
+            val ifc = ifaceEdit.text.toString().trim()
+            if (!Regex("^[A-Za-z0-9_.-]{2,15}$").matches(ifc)) { toast("Interfaz no válida"); return@btn }
+            thread {
+                val r = Root.run("ip -4 addr show " + ifc + "; echo; ip route show dev " + ifc + "; echo; ip neigh show dev " + ifc)
+                runOnUiThread { dialogText("Red del hotspot", r.out) }
+            }
+        })
+
         val c3 = card()
         text(c3, "Acerca de", 16f, true)
         text(c3, "Root-tem v" + BuildConfig.VERSION_NAME + "\nRequiere root (Magisk). Los ajustes se guardan en /data/adb/roottem y el servicio en /data/adb/service.d/hotspot-filter.sh.", 12f, false, grey)
+    }
+
+    // ---------- página: Tráfico ----------
+
+    private fun buildTraffic() {
+        val c1 = card()
+        text(c1, "Registro de tráfico por dominio", 16f, true)
+        text(c1, "El A12 pasa a ser un proxy de nombres: apunta qué dominios visita cada aparato y cuántos datos gasta en cada uno, y guarda el historial 90 días. Al activarlo, las consultas DNS de los aparatos pasan por un servicio de Root-tem (puerto 5354).", 12f, false, grey)
+        sw(c1, "Registrar el tráfico", st.trafficLog) { st.trafficLog = it }
+        text(c1, "DNS al que consulta el registro (hasta 3 IP, separadas por coma). Si AdGuard Home está redirigido, se usa primero.", 12f, false, grey)
+        trafUpEdit = edit(c1, st.trafUp, "1.1.1.1,8.8.8.8", false)
+        trafStatus = text(c1, "", 12f, true, grey)
+        text(c1, "Límites: el dominio sale de las respuestas DNS, así que es aproximado. Los sitios que comparten IP (grandes redes de contenido) pueden aparecer bajo otro nombre, y lo que va por IP directa o DNS cifrado aparece como \"(sin nombre)\". No ve el contenido de las páginas, solo cuántos datos mueve cada dominio.", 11f, false, grey)
+
+        val c2 = card()
+        text(c2, "Consumo", 16f, true)
+        trafDevSp = Spinner(this)
+        trafPerSp = Spinner(this)
+        trafPerSp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Hoy", "Últimos 7 días", "Últimos 30 días", "Todo el historial"))
+        trafGroup = CheckBox(this)
+        trafGroup.text = "Agrupar por dominio principal"
+        trafGroup.isChecked = true
+        val lis = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(a: AdapterView<*>?, v: View?, pos: Int, id: Long) { renderTraffic() }
+            override fun onNothingSelected(a: AdapterView<*>?) {}
+        }
+        trafDevSp.onItemSelectedListener = lis
+        trafPerSp.onItemSelectedListener = lis
+        trafGroup.setOnCheckedChangeListener { _, _ -> renderTraffic() }
+        c2.addView(trafDevSp)
+        c2.addView(trafPerSp)
+        c2.addView(trafGroup)
+        trafBox = LinearLayout(this)
+        trafBox.orientation = LinearLayout.VERTICAL
+        c2.addView(trafBox)
+        c2.addView(btn("Actualizar", true) { loadTraffic() })
+        c2.addView(btn("Consultas DNS recientes", false) {
+            thread {
+                val r = Root.runAsset(this, "traffic.sh", "log")
+                runOnUiThread { dialogText("Consultas DNS recientes", if (r.out.isBlank()) "Aún no hay consultas registradas." else r.out) }
+            }
+        })
+        c2.addView(btn("Borrar historial", false) {
+            AlertDialog.Builder(this).setTitle("Borrar historial").setMessage("Se borra todo el registro de tráfico. No se puede deshacer.")
+                .setPositiveButton("Borrar") { _, _ ->
+                    thread { Root.runAsset(this, "traffic.sh", "reset"); runOnUiThread { loadTraffic() } }
+                }.setNegativeButton("Cancelar", null).show()
+        })
+    }
+
+    private fun devLabel(mac: String): String {
+        val d = st.devices()[mac]
+        if (d != null && d.name.isNotEmpty()) return d.name
+        val n = names[mac]
+        return if (n != null) Fmt.pretty(n) else mac
+    }
+
+    private fun loadTraffic() {
+        thread {
+            val r = Root.runAsset(this, "traffic.sh", "show")
+            val age = Root.run("[ -f /data/adb/roottem/daemon.beat ] && echo \$(( \$(date +%s) - \$(cat /data/adb/roottem/daemon.beat) ))").out.trim().toLongOrNull()
+            val rows = ArrayList<TRow>()
+            for (l in r.out.lines()) {
+                val f = l.split("\t")
+                if (f.size < 6) continue
+                rows.add(TRow(f[0], f[1], f[2], f[3].toLongOrNull() ?: 0L, f[4].toLongOrNull() ?: 0L, f[5].toLongOrNull() ?: 0L))
+            }
+            runOnUiThread {
+                trafRows = rows
+                trafStatus.text = if (!st.trafficLog) "Registro apagado."
+                    else if (age != null && age < 30) "Servicio de registro en marcha."
+                    else "Servicio parado: toca \"Aplicar cambios\" y espera unos segundos."
+                trafStatus.setTextColor(if (age != null && age < 30) green else grey)
+                val macs = ArrayList<String>()
+                for (x in rows) if (!macs.contains(x.mac)) macs.add(x.mac)
+                val keep = trafDevSp.selectedItemPosition
+                trafMacs = macs
+                trafDevSp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                    listOf("Todos los dispositivos") + macs.map { devLabel(it) })
+                if (keep in 0..macs.size) trafDevSp.setSelection(keep)
+                renderTraffic()
+            }
+        }
+    }
+
+    private fun mainDomain(d: String): String {
+        if (!d.contains('.') || d.startsWith("(")) return d
+        val p = d.split(".")
+        if (p.size >= 3 && p[p.size - 1].length == 2 && p[p.size - 2].length <= 3) return p.takeLast(3).joinToString(".")
+        return p.takeLast(2).joinToString(".")
+    }
+
+    private fun renderTraffic() {
+        if (!::trafBox.isInitialized) return
+        trafBox.removeAllViews()
+        val per = trafPerSp.selectedItemPosition
+        val days = when (per) { 0 -> 1; 1 -> 7; 2 -> 30; else -> 0 }
+        var cutoff = ""
+        if (days > 0) {
+            val cal = java.util.Calendar.getInstance()
+            cal.add(java.util.Calendar.DAY_OF_YEAR, -(days - 1))
+            cutoff = java.text.SimpleDateFormat("yyyyMMdd").format(cal.time)
+        }
+        val sel = trafDevSp.selectedItemPosition
+        val mac = if (sel > 0 && sel - 1 < trafMacs.size) trafMacs[sel - 1] else null
+        val grp = trafGroup.isChecked
+        val byDom = HashMap<String, LongArray>()
+        val byDev = HashMap<String, LongArray>()
+        var up = 0L
+        var down = 0L
+        for (x in trafRows) {
+            if (cutoff.isNotEmpty() && x.day < cutoff) continue
+            val dv = byDev.getOrPut(x.mac) { LongArray(2) }
+            dv[0] += x.up; dv[1] += x.down
+            if (mac != null && x.mac != mac) continue
+            up += x.up; down += x.down
+            val k = if (grp) mainDomain(x.domain) else x.domain
+            val a = byDom.getOrPut(k) { LongArray(3) }
+            a[0] += x.up; a[1] += x.down; a[2] += x.q
+        }
+        if (trafRows.isEmpty()) {
+            text(trafBox, "Aún no hay datos. Activa el registro, toca \"Aplicar cambios\" y navega desde algún aparato.", 13f, false, grey).setPadding(0, dp(8), 0, dp(4))
+            return
+        }
+        text(trafBox, "Total: ↓ " + Fmt.bytes(down) + "   ↑ " + Fmt.bytes(up) + "   (" + Fmt.bytes(down + up) + ")", 14f, true, green).setPadding(0, dp(8), 0, dp(4))
+        if (mac == null) {
+            text(trafBox, "Por dispositivo", 12f, true, grey)
+            for ((m, v) in byDev.entries.sortedByDescending { it.value[0] + it.value[1] }.take(15)) {
+                text(trafBox, devLabel(m) + "  ·  ↓ " + Fmt.bytes(v[1]) + "  ↑ " + Fmt.bytes(v[0]), 13f)
+            }
+        }
+        val t = text(trafBox, "Por dominio", 12f, true, grey)
+        t.setPadding(0, dp(10), 0, 0)
+        for ((d, v) in byDom.entries.sortedByDescending { it.value[0] + it.value[1] }.take(60)) {
+            text(trafBox, d, 13f, true)
+            text(trafBox, "↓ " + Fmt.bytes(v[1]) + "   ↑ " + Fmt.bytes(v[0]) + "   ·  " + v[2] + " consultas", 11f, false, grey)
+        }
     }
 
     // ---------- acciones ----------
@@ -1241,17 +1739,20 @@ class MainActivity : Activity() {
     private fun apply() {
         val kb = rateEdit.text.toString().trim().toIntOrNull()
         if (kb == null || kb < 10 || kb > 100000) {
-            show(4); toast("Velocidad global no válida (10 a 100000 KB/s)"); return
+            show(5); toast("Velocidad global no válida (10 a 100000 KB/s)"); return
         }
         val iface = ifaceEdit.text.toString().trim()
         val vif = vifEdit.text.toString().trim()
         val ifRe = Regex("^[A-Za-z0-9_.-]{2,15}$")
-        if (!ifRe.matches(iface)) { show(4); toast("Interfaz del hotspot no válida"); return }
-        if (!ifRe.matches(vif)) { show(3); toast("Interfaz de la VPN no válida"); return }
+        if (!ifRe.matches(iface)) { show(5); toast("Interfaz del hotspot no válida"); return }
+        if (!ifRe.matches(vif)) { show(4); toast("Interfaz de la VPN no válida"); return }
         val port = portEdit.text.toString().trim().toIntOrNull()
-        if (port == null || port < 1 || port > 65535) { show(2); toast("Puerto no válido"); return }
+        if (port == null || port < 1 || port > 65535) { show(3); toast("Puerto no válido"); return }
         val dir = aghEdit.text.toString().trim()
-        if (!Regex("^[A-Za-z0-9_./-]*$").matches(dir)) { show(2); toast("Ruta de AdGuard Home no válida"); return }
+        if (!Regex("^[A-Za-z0-9_./-]*$").matches(dir)) { show(3); toast("Ruta de AdGuard Home no válida"); return }
+        val ups = trafUpEdit.text.toString().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (ups.isEmpty() || ups.size > 3 || ups.any { !Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$").matches(it) }) { show(2); toast("DNS del registro no válido (hasta 3 IP separadas por coma)"); return }
+        st.trafUp = ups.joinToString(",")
         st.rateKb = kb
         st.iface = iface
         st.vpnIface = vif
