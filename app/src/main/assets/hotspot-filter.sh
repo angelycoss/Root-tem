@@ -5,11 +5,12 @@ mkdir -p "$D"
 LOG="$D/log"
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 20000 ] && : > "$LOG"
 NOW="$1"
-P_CONF=""; P_NET=""; P_BLK=""
+P_CONF=""; P_NET=""; P_BLK=""; P_ALLOW=""; CNT=0
 
 load() {
   IF=swlan0; USE_RATE=1; RATE=300; VPN_ON=0; VIF=tun0; VPN_KILL=1; VPN_TABLE=200
   DNS_BLOCK=1; BLOCK_DOT=0; REDIR_DNS=0; REDIR_PORT=5353; AGH_AUTO=0; AGH_DIR=""
+  SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127
   [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 }
 sig() { cat "$@" 2>/dev/null | md5sum | cut -d' ' -f1; }
@@ -67,30 +68,85 @@ resolve_ips() {
   done
   mv -f "$D/ipmap.new" "$D/ipmap"
 }
-quota_check() {
+
+# ---- IP de los dominios permitidos sin acceso (se refrescan cada 5 min) ----
+resolve_allow() {
+  rm -f "$D/allow.ips.new"
+  if [ -s "$D/allow.conf" ]; then
+    while read d; do
+      case "$d" in ''|\#*) continue;; esac
+      for h in "$d" "www.$d"; do
+        l=$(ping -c 1 -W 2 "$h" 2>/dev/null | head -1)
+        a=${l#*\(}; a=${a%%\)*}
+        case "$a" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$d $a" >> "$D/allow.ips.new";; esac
+      done
+    done < "$D/allow.conf"
+  fi
+  cat "$D/allow.ips" "$D/allow.ips.new" 2>/dev/null | grep -v '^$' | sort -u > "$D/allow.ips.m"
+  : > "$D/allow.ips.t"
+  while read d a; do
+    grep -qx "$d" "$D/allow.conf" 2>/dev/null && echo "$d $a" >> "$D/allow.ips.t"
+  done < "$D/allow.ips.m"
+  tail -n 80 "$D/allow.ips.t" > "$D/allow.ips"
+  rm -f "$D/allow.ips.m" "$D/allow.ips.t" "$D/allow.ips.new"
+}
+
+# ---- política por aparato: apagado, horario, vigencia y cuota ----
+in_window() { # $1 inicio, $2 fin (minutos), $3 dias (mascara lunes=1)
+  [ $(( ($3 >> (DOW - 1)) & 1 )) -eq 1 ] || return 1
+  [ "$1" -eq "$2" ] && return 0
+  if [ "$1" -lt "$2" ]; then
+    [ "$NMIN" -ge "$1" ] && [ "$NMIN" -lt "$2" ]
+  else
+    [ "$NMIN" -ge "$1" ] || [ "$NMIN" -lt "$2" ]
+  fi
+}
+policy_check() {
+  NTS=$(date +%s)
+  H=$(date +%H); MI=$(date +%M); DOW=$(date +%u)
+  NMIN=$(( ${H#0} * 60 + ${MI#0} ))
   : > "$D/blocked.new"
-  while read M R Q; do
-    case "$Q" in ''|0) continue;; esac
-    l=$(grep "^$M " "$D/usage.db" | head -1)
-    [ -z "$l" ] && continue
-    set -- $l
-    [ $(( $2 + $3 )) -ge $(( Q * 1048576 )) ] && echo "$M" >> "$D/blocked.new"
+  while read M R Q EN SM SS SE SD EXP rest; do
+    [ -z "$M" ] && continue
+    reason=""
+    [ "$EN" = "0" ] && reason=off
+    if [ -z "$reason" ]; then
+      case "$SM" in
+        1) in_window "$SS" "$SE" "$SD" || reason=horario;;
+        2) ;;
+        *) [ "$SCHED_ON" = "1" ] && { in_window "$SCHED_START" "$SCHED_END" "$SCHED_DAYS" || reason=horario; };;
+      esac
+    fi
+    if [ -z "$reason" ] && [ "${EXP:-0}" -gt 0 ] && [ "$NTS" -ge "$EXP" ]; then reason=vencido; fi
+    if [ -z "$reason" ] && [ "${Q:-0}" -gt 0 ]; then
+      l=$(grep "^$M " "$D/usage.db" | head -1)
+      if [ -n "$l" ]; then
+        set -- $l
+        [ $(( $2 + $3 )) -ge $(( Q * 1048576 )) ] && reason=cuota
+      fi
+    fi
+    [ -n "$reason" ] && echo "$M $reason" >> "$D/blocked.new"
   done < "$D/devices.conf"
   mv -f "$D/blocked.new" "$D/blocked"
 }
 
 # ---- construcción de reglas ----
+allow_ips() { cut -d' ' -f2 "$D/allow.ips" 2>/dev/null | sort -u; }
+
 build_filter() {
   for T in $TS; do
     $T -F HSFILTER
-    while read M R Q; do [ -n "$M" ] && $T -A HSFILTER -m mac --mac-source "$M" -j RETURN; done < "$D/devices.conf"
+    while read M R Q rest; do [ -n "$M" ] && $T -A HSFILTER -m mac --mac-source "$M" -j RETURN; done < "$D/devices.conf"
+    if [ "$T" = "iptables" ]; then
+      for a in $(allow_ips); do iptables -A HSFILTER -d "$a" -j RETURN; done
+    fi
     $T -A HSFILTER -j DROP
   done
 }
 build_rate() {
   iptables -F HSRATE; iptables -F HSACC
   n=0
-  while read M R Q; do
+  while read M R Q rest; do
     [ -z "$M" ] && continue
     ip=$(ipof "$M"); [ -z "$ip" ] && continue
     n=$((n+1))
@@ -109,23 +165,40 @@ build_rate() {
 }
 build_blk() {
   iptables -F HSBLK
-  while read M; do
+  AIPS=$(allow_ips)
+  while read M reason; do
     [ -z "$M" ] && continue
+    ip=$(ipof "$M")
+    for a in $AIPS; do
+      iptables -A HSBLK -i "$IF" -m mac --mac-source "$M" -d "$a" -j RETURN
+      [ -n "$ip" ] && iptables -A HSBLK -o "$IF" -s "$a" -d "$ip" -j RETURN
+    done
     iptables -A HSBLK -i "$IF" -m mac --mac-source "$M" -j DROP
-    ip=$(ipof "$M"); [ -n "$ip" ] && iptables -A HSBLK -o "$IF" -d "$ip" -j DROP
+    [ -n "$ip" ] && iptables -A HSBLK -o "$IF" -d "$ip" -j DROP
   done < "$D/blocked"
+}
+dns_rule() { # $1 = dominio, resto = condiciones extra (por MAC)
+  d="$1"; shift
+  h=$(hexdom "$d")
+  for p in udp tcp; do iptables -A HSDNS -i "$IF" -p $p --dport 53 "$@" -m string --algo bm $ICASE --hex-string "$h" -j DROP; done
 }
 build_dns() {
   iptables -F HSDNS
   if [ "$BLOCK_DOT" = "1" ]; then
     for p in tcp udp; do iptables -A HSDNS -i "$IF" -p $p --dport 853 -j DROP; done
   fi
-  if [ "$DNS_BLOCK" = "1" ] && [ "$STR_OK" = "1" ]; then
-    while read d; do
-      case "$d" in ''|\#*) continue;; esac
-      h=$(hexdom "$d")
-      for p in udp tcp; do iptables -A HSDNS -i "$IF" -p $p --dport 53 -m string --algo bm $ICASE --hex-string "$h" -j DROP; done
-    done < "$D/domains.conf"
+  if [ "$STR_OK" = "1" ]; then
+    if [ "$DNS_BLOCK" = "1" ]; then
+      while read d; do
+        case "$d" in ''|\#*) continue;; esac
+        dns_rule "$d"
+      done < "$D/domains.conf"
+    fi
+    while read m d; do
+      case "$m" in ''|\#*) continue;; esac
+      [ -z "$d" ] && continue
+      dns_rule "$d" -m mac --mac-source "$m"
+    done < "$D/devdom.conf"
   fi
   iptables -t nat -F HSDNSNAT
   if [ "$REDIR_DNS" = "1" ]; then
@@ -133,16 +206,25 @@ build_dns() {
   fi
 }
 build_vpn_chain() {
-  iptables -F HSVPN
-  if [ "$VPN_ON" = "1" ] && [ "$VPN_KILL" = "1" ]; then
-    iptables -A HSVPN -i "$IF" -o "$IF" -j RETURN
-    iptables -A HSVPN -i "$IF" ! -o "$VIF" -j DROP
+  iptables -F HSVPN; iptables -F HSVPNA
+  if [ "$VPN_ON" = "1" ]; then
+    if [ "$VPN_KILL" = "1" ]; then
+      iptables -A HSVPN -i "$IF" -o "$IF" -j RETURN
+      iptables -A HSVPN -i "$IF" ! -o "$VIF" -j DROP
+    fi
+    # Android descarta lo que reenvia a una interfaz que no es su "upstream":
+    # se acepta explicitamente (esta cadena va la ultima, tras el filtro).
+    iptables -A HSVPNA -i "$IF" -o "$VIF" -j ACCEPT
+    iptables -A HSVPNA -i "$VIF" -o "$IF" -m state --state ESTABLISHED,RELATED -j ACCEPT
   fi
 }
 vpn_clean() {
   ip rule show | grep -q "^5000:" && ip rule del pref 5000 2>/dev/null
+  ip rule show | grep -q "^4999:" && ip rule del pref 4999 2>/dev/null
   while iptables -t nat -D POSTROUTING -o "$VIF" -j MASQUERADE 2>/dev/null; do :; done
+  while iptables -t mangle -D FORWARD -o "$VIF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
   ip route flush table "$VPN_TABLE" 2>/dev/null
+  ip route flush table 201 2>/dev/null
 }
 vpn_routes() {
   if [ "$VPN_ON" = "1" ]; then
@@ -150,7 +232,14 @@ vpn_routes() {
       for f in all default "$IF" "$VIF"; do echo 0 > /proc/sys/net/ipv4/conf/$f/rp_filter 2>/dev/null; done
       ip route replace default dev "$VIF" table "$VPN_TABLE" 2>>"$LOG"
       ip rule show | grep -q "iif $IF lookup $VPN_TABLE" || ip rule add iif "$IF" lookup "$VPN_TABLE" pref 5000 2>>"$LOG"
-      iptables -t nat -C POSTROUTING -o "$VIF" -j MASQUERADE 2>/dev/null || iptables -t nat -I POSTROUTING 1 -o "$VIF" -j MASQUERADE
+      # respuestas: lo que llega por la VPN hacia el hotspot debe volver por swlan0
+      SUBNET=$(ip route show table all 2>/dev/null | grep " dev $IF " | grep -v '^default' | cut -d' ' -f1 | grep '^[0-9.]*/[0-9]*$' | head -1)
+      if [ -n "$SUBNET" ]; then
+        ip route replace "$SUBNET" dev "$IF" table 201 2>>"$LOG"
+        ip rule show | grep -q "iif $VIF lookup 201" || ip rule add iif "$VIF" lookup 201 pref 4999 2>>"$LOG"
+      fi
+      iptables -t nat -C POSTROUTING -o "$VIF" -j MASQUERADE 2>/dev/null || iptables -t nat -I POSTROUTING 1 -o "$VIF" -j MASQUERADE 2>>"$LOG"
+      iptables -t mangle -C FORWARD -o "$VIF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o "$VIF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>>"$LOG"
     fi
   else
     vpn_clean
@@ -158,20 +247,20 @@ vpn_routes() {
 }
 
 # ---- enganches en FORWARD / INPUT / nat ----
+CH="HSDNS HSVPN HSBLK HSRATE HSACC HSVPNA"
 hooks_ok() {
-  for c in HSDNS HSVPN HSBLK HSRATE HSACC; do iptables -C FORWARD -j $c 2>/dev/null || return 1; done
-  iptables -C FORWARD -i "$IF" -j HSFILTER 2>/dev/null || return 1
+  for c in $CH; do iptables -C FORWARD -j $c 2>/dev/null || return 1; done
   iptables -C INPUT -j HSDNS 2>/dev/null || return 1
   for T in $TS; do $T -C FORWARD -i "$IF" -j HSFILTER 2>/dev/null || return 1; done
   return 0
 }
 hook_all() {
-  for c in HSDNS HSVPN HSBLK HSRATE HSACC; do while iptables -D FORWARD -j $c 2>/dev/null; do :; done; done
+  for c in $CH; do while iptables -D FORWARD -j $c 2>/dev/null; do :; done; done
   while iptables -D INPUT -j HSDNS 2>/dev/null; do :; done
   for T in $TS; do
     while $T -D FORWARD -i "$IF" -j HSFILTER 2>/dev/null; do :; done
   done
-  for c in HSACC HSRATE; do iptables -I FORWARD 1 -j $c; done
+  for c in HSVPNA HSACC HSRATE; do iptables -I FORWARD 1 -j $c; done
   for T in $TS; do $T -I FORWARD 1 -i "$IF" -j HSFILTER; done
   for c in HSBLK HSVPN HSDNS; do iptables -I FORWARD 1 -j $c; done
   iptables -I INPUT 1 -j HSDNS
@@ -185,15 +274,21 @@ agh_start() {
 
 cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
-  for c in HSRATE HSACC HSBLK HSVPN HSDNS; do iptables -N $c 2>/dev/null; done
+  for c in $CH; do iptables -N $c 2>/dev/null; done
   iptables -t nat -N HSDNSNAT 2>/dev/null
-  touch "$D/usage.db" "$D/ipmap" "$D/blocked" "$D/devices.conf" "$D/domains.conf"
+  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips; do touch "$D/$f"; done
+  S_ALLOW=$(sig "$D/allow.conf")
+  if [ "$S_ALLOW" != "$P_ALLOW" ] || [ $((CNT % 30)) -eq 0 ]; then
+    resolve_allow >/dev/null 2>&1 &
+    P_ALLOW="$S_ALLOW"
+  fi
+  CNT=$((CNT+1))
   read_acc
   resolve_ips
-  quota_check
-  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf")
+  policy_check
+  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips")
   S_NET=$(sig "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
-  S_BLK=$(sig "$D/blocked" "$D/ipmap")
+  S_BLK=$(sig "$D/blocked" "$D/ipmap" "$D/allow.ips")
   FIX=""
   if ! hooks_ok; then FIX=1; P_CONF=""; P_NET=""; P_BLK=""; fi
   if [ "$S_CONF" != "$P_CONF" ]; then

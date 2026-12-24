@@ -33,6 +33,7 @@ class MainActivity : Activity() {
     private lateinit var devBox: LinearLayout
     private lateinit var connBox: LinearLayout
     private lateinit var domBox: LinearLayout
+    private lateinit var allowBox: LinearLayout
     private lateinit var rateEdit: EditText
     private lateinit var ifaceEdit: EditText
     private lateinit var portEdit: EditText
@@ -47,7 +48,7 @@ class MainActivity : Activity() {
     private class Neigh(val ip: String, val mac: String, val state: String)
     private var neigh = ArrayList<Neigh>()
     private var usage = HashMap<String, Pair<Long, Long>>()
-    private var blocked = HashSet<String>()
+    private var blocked = HashMap<String, String>()
 
     private val green = Color.parseColor("#1B5E20")
     private val red = Color.parseColor("#B71C1C")
@@ -373,7 +374,7 @@ class MainActivity : Activity() {
             val r = Root.runAsset(this, "state.sh", iface)
             val n = ArrayList<Neigh>()
             val u = HashMap<String, Pair<Long, Long>>()
-            val b = HashSet<String>()
+            val b = HashMap<String, String>()
             var sec = ""
             for (l in r.out.lines()) {
                 val t = l.trim()
@@ -393,7 +394,10 @@ class MainActivity : Activity() {
                         val p = t.split(" ")
                         if (p.size >= 3) u[p[0]] = Pair(p[1].toLongOrNull() ?: 0L, p[2].toLongOrNull() ?: 0L)
                     }
-                    "##BLOCKED" -> b.add(t)
+                    "##BLOCKED" -> {
+                        val p = t.split(" ")
+                        b[p[0]] = if (p.size > 1) p[1] else "cuota"
+                    }
                 }
             }
             runOnUiThread {
@@ -416,27 +420,64 @@ class MainActivity : Activity() {
             val box = LinearLayout(this)
             box.orientation = LinearLayout.VERTICAL
             box.setPadding(0, dp(10), 0, dp(6))
-            text(box, if (d.name.isEmpty()) "Sin nombre" else d.name, 15f, true)
+            val top = LinearLayout(this)
+            top.orientation = LinearLayout.HORIZONTAL
+            top.gravity = Gravity.CENTER_VERTICAL
+            val nameTv = TextView(this)
+            nameTv.text = if (d.name.isEmpty()) "Sin nombre" else d.name
+            nameTv.textSize = 15f
+            nameTv.setTypeface(null, Typeface.BOLD)
+            top.addView(nameTv, LinearLayout.LayoutParams(0, -2, 1f))
+            val onOff = Switch(this)
+            onOff.text = "Internet "
+            onOff.isChecked = d.enabled
+            onOff.setOnCheckedChangeListener { _, v ->
+                val m = st.devices()
+                m[mac]?.enabled = v
+                st.saveDevices(m)
+                markDirty()
+                apply()
+            }
+            top.addView(onOff)
+            box.addView(top)
             val rnd = Mac.isRandom(mac)
             text(box, mac + (if (rnd) "  (MAC aleatoria)" else ""), 12f, false, if (rnd) orange else grey)
+            val reason = blocked[mac]
+            if (!d.enabled) {
+                text(box, "SIN INTERNET: apagado a mano", 12f, true, red)
+            } else if (reason != null) {
+                val why = when (reason) {
+                    "horario" -> "fuera del horario permitido"
+                    "vencido" -> "el plan venció"
+                    "cuota" -> "se acabaron los datos del plan"
+                    else -> reason
+                }
+                text(box, "SIN INTERNET: " + why, 12f, true, red)
+            } else {
+                text(box, "Con internet", 12f, true, green)
+            }
             val ip = neigh.firstOrNull { it.mac == mac }?.ip
             val us = usage[mac] ?: Pair(0L, 0L)
             text(box, (if (ip != null) "IP " + ip + " · " else "Sin conexión · ") +
                 "↑ " + Fmt.bytes(us.first) + "  ↓ " + Fmt.bytes(us.second) + "  (total " + Fmt.bytes(us.first + us.second) + ")", 12f)
             text(box, "Velocidad: " + (if (d.rateKb > 0) Fmt.rate(d.rateKb) else if (st.useRate) "global, " + Fmt.rate(st.rateKb) else "sin límite"), 12f, false, grey)
-            if (d.quotaMb > 0) {
-                val cut = blocked.contains(mac)
-                text(box, "Cuota: " + Fmt.bytes(us.first + us.second) + " de " + Fmt.quota(d.quotaMb) +
-                    (if (cut) "  · SIN INTERNET (cuota superada)" else ""), 12f, cut, if (cut) red else grey)
-            } else {
-                text(box, "Cuota: sin límite", 12f, false, grey)
-            }
-            val row = LinearLayout(this)
-            row.orientation = LinearLayout.HORIZONTAL
-            row.addView(small("Editar", green) { editDevice(mac, d.name, d, false) })
-            row.addView(small("Reiniciar uso", green) { resetUsage(mac) })
-            row.addView(small("Eliminar", red) { confirmDelete(mac, d.name) })
-            box.addView(row)
+            text(box, "Datos del plan: " + (if (d.quotaMb > 0) Fmt.bytes(us.first + us.second) + " de " + Fmt.quota(d.quotaMb) else "sin cuota"), 12f, false, grey)
+            text(box, "Vigencia: " + expiryText(d.expiry), 12f, false, grey)
+            text(box, "Horario: " + schedText(d), 12f, false, grey)
+            val nd = d.domains.split(",").count { it.isNotBlank() }
+            text(box, "Dominios bloqueados solo para él: " + nd, 12f, false, grey)
+            val row1 = LinearLayout(this)
+            row1.orientation = LinearLayout.HORIZONTAL
+            row1.addView(small("Editar", green) { editDevice(mac, d.name, d, false) })
+            row1.addView(small("Plan y datos", green) { planDialog(mac) })
+            row1.addView(small("Horario", green) { scheduleDialog(mac) })
+            box.addView(row1)
+            val row2 = LinearLayout(this)
+            row2.orientation = LinearLayout.HORIZONTAL
+            row2.addView(small("Dominios", green) { devDomainsDialog(mac) })
+            row2.addView(small("Reiniciar uso", green) { resetUsage(mac) })
+            row2.addView(small("Eliminar", red) { confirmDelete(mac, d.name) })
+            box.addView(row2)
             devBox.addView(box)
         }
 
@@ -491,12 +532,7 @@ class MainActivity : Activity() {
         e3.inputType = InputType.TYPE_CLASS_NUMBER
         if (d0.rateKb > 0) e3.setText(d0.rateKb.toString())
         box.addView(e3)
-        val e4 = EditText(this)
-        e4.hint = "Cuota de datos en MB (vacío = sin cuota)"
-        e4.inputType = InputType.TYPE_CLASS_NUMBER
-        if (d0.quotaMb > 0) e4.setText(d0.quotaMb.toString())
-        box.addView(e4)
-        text(box, "1 GB = 1024 MB. 1000 KB/s = 1 MB/s. Al llegar a la cuota (subida + bajada) se corta el internet de ese aparato hasta que reinicies su uso o subas la cuota.", 11f, false, grey)
+        text(box, "1000 KB/s = 1 MB/s. Los datos del plan y la vigencia se cambian en \"Plan y datos\".", 11f, false, grey)
         val sv = ScrollView(this)
         sv.addView(box)
         AlertDialog.Builder(this)
@@ -505,16 +541,16 @@ class MainActivity : Activity() {
             .setPositiveButton("Guardar") { _, _ ->
                 val mac = Mac.norm(e1.text.toString())
                 val rate = e3.text.toString().trim().toIntOrNull() ?: 0
-                val quota = e4.text.toString().trim().toIntOrNull() ?: 0
                 if (mac == null) {
                     toast("MAC no válida. Formato: aa:bb:cc:dd:ee:ff")
                 } else if (rate < 0 || rate > 100000 || (rate in 1..9)) {
                     toast("Velocidad no válida (10 a 100000 KB/s)")
-                } else if (quota < 0 || quota > 10000000) {
-                    toast("Cuota no válida")
                 } else {
                     val m = st.devices()
-                    m[mac] = Dev(e2.text.toString().trim(), rate, quota)
+                    val old = m[mac] ?: d0
+                    old.name = e2.text.toString().trim()
+                    old.rateKb = rate
+                    m[mac] = old
                     st.saveDevices(m)
                     markDirty()
                     renderDevices()
@@ -570,12 +606,23 @@ class MainActivity : Activity() {
         domBox = LinearLayout(this)
         domBox.orientation = LinearLayout.VERTICAL
         c1.addView(domBox)
-        c1.addView(btn("Añadir dominio", true) { addDomainDialog() })
-        c1.addView(btn("Pegar lista de dominios", false) { pasteDomains() })
+        c1.addView(btn("Añadir dominio", true) { addDomainDialog(false) })
+        c1.addView(btn("Pegar lista de dominios", false) { pasteDomains(false) })
         c1.addView(btn("Añadir lista: redes sociales", false) { addPreset(presetSocial) })
         c1.addView(btn("Añadir lista: anuncios y rastreo", false) { addPreset(presetAds) })
         c1.addView(btn("Vaciar lista", false) { st.saveDomains(emptyList()); markDirty(); renderDomains() })
+        text(c1, "Para bloquear dominios solo a un aparato, usa el botón \"Dominios\" de ese aparato en la pestaña Dispositivos.", 11f, false, grey)
 
+        val cA = card()
+        text(cA, "Dominios permitidos sin acceso", 16f, true)
+        text(cA, "Lista global de páginas a las que pueden entrar los aparatos que NO tienen internet: los que no están en la lista blanca, los apagados, fuera de horario, sin datos o con el plan vencido. Útil para dejar abierta, por ejemplo, la página donde renuevan su plan o una app de mensajes.", 12f, false, grey)
+        allowBox = LinearLayout(this)
+        allowBox.orientation = LinearLayout.VERTICAL
+        cA.addView(allowBox)
+        cA.addView(btn("Permitir dominio", true) { addDomainDialog(true) })
+        cA.addView(btn("Pegar lista de dominios permitidos", false) { pasteDomains(true) })
+        cA.addView(btn("Vaciar lista", false) { st.saveAllowDomains(emptyList()); markDirty(); renderDomains() })
+        text(cA, "Cómo funciona: la app averigua las direcciones IP de cada dominio (y de su versión con www) cada 5 minutos y las deja pasar. Los sitios que usan muchas direcciones distintas (grandes redes de contenido) pueden cargar a medias; añade también los dominios auxiliares que use la página.", 11f, false, grey)
         val c2 = card()
         text(c2, "Cierra las salidas", 16f, true)
         sw(c2, "Bloquear DNS privado (puerto 853)", st.blockDot) { st.blockDot = it }
@@ -609,14 +656,21 @@ class MainActivity : Activity() {
     }
 
     private fun renderDomains() {
-        domBox.removeAllViews()
-        val ds = st.domains()
+        renderDomList(domBox, st.domains(), "Sin dominios bloqueados.") { d ->
+            val x = st.domains(); x.remove(d); st.saveDomains(x)
+        }
+        renderDomList(allowBox, st.allowDomains(), "Ningún dominio permitido.") { d ->
+            val x = st.allowDomains(); x.remove(d); st.saveAllowDomains(x)
+        }
+    }
+
+    private fun renderDomList(box: LinearLayout, ds: Set<String>, empty: String, remove: (String) -> Unit) {
+        box.removeAllViews()
         if (ds.isEmpty()) {
-            val t = text(domBox, "Sin dominios bloqueados.", 13f, false, grey)
-            t.setPadding(0, dp(8), 0, dp(4))
+            text(box, empty, 13f, false, grey).setPadding(0, dp(8), 0, dp(4))
             return
         }
-        text(domBox, ds.size.toString() + " dominios", 12f, true, green).setPadding(0, dp(8), 0, 0)
+        text(box, ds.size.toString() + " dominios", 12f, true, green).setPadding(0, dp(8), 0, 0)
         for (d in ds) {
             val r = LinearLayout(this)
             r.orientation = LinearLayout.HORIZONTAL
@@ -626,20 +680,18 @@ class MainActivity : Activity() {
             t.textSize = 14f
             r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
             val b = small("Quitar", red) {
-                val s = st.domains()
-                s.remove(d)
-                st.saveDomains(s)
+                remove(d)
                 markDirty()
                 renderDomains()
             }
             b.layoutParams = LinearLayout.LayoutParams(dp(90), dp(38))
             r.addView(b)
-            domBox.addView(r)
+            box.addView(r)
         }
     }
 
-    private fun addDomains(list: List<String>): Int {
-        val s = st.domains()
+    private fun addDomains(list: List<String>, allow: Boolean = false): Int {
+        val s = if (allow) st.allowDomains() else st.domains()
         var n = 0
         for (x in list) {
             val c = cleanDomain(x) ?: continue
@@ -647,7 +699,7 @@ class MainActivity : Activity() {
             if (s.add(c)) n++
         }
         if (n > 0) {
-            st.saveDomains(s)
+            if (allow) st.saveAllowDomains(s) else st.saveDomains(s)
             markDirty()
             renderDomains()
         }
@@ -658,7 +710,7 @@ class MainActivity : Activity() {
         toast("Añadidos: " + addDomains(l))
     }
 
-    private fun addDomainDialog() {
+    private fun addDomainDialog(allow: Boolean = false) {
         val e = EditText(this)
         e.hint = "ejemplo.com"
         e.setSingleLine(true)
@@ -667,16 +719,16 @@ class MainActivity : Activity() {
         box.setPadding(dp(20), dp(8), dp(20), 0)
         box.addView(e, LinearLayout.LayoutParams(-1, -2))
         AlertDialog.Builder(this)
-            .setTitle("Bloquear dominio")
+            .setTitle(if (allow) "Permitir dominio" else "Bloquear dominio")
             .setView(box)
             .setPositiveButton("Añadir") { _, _ ->
-                if (addDomains(listOf(e.text.toString())) == 0) toast("Dominio no válido o ya está en la lista")
+                if (addDomains(listOf(e.text.toString()), allow) == 0) toast("Dominio no válido o ya está en la lista")
             }
             .setNegativeButton("Cancelar", null)
             .show()
     }
 
-    private fun pasteDomains() {
+    private fun pasteDomains(allow: Boolean = false) {
         val e = EditText(this)
         e.hint = "Un dominio por línea"
         e.minLines = 5
@@ -689,7 +741,251 @@ class MainActivity : Activity() {
             .setView(box)
             .setPositiveButton("Añadir") { _, _ ->
                 val parts = e.text.toString().split(Regex("[\\s,;]+"))
-                toast("Añadidos: " + addDomains(parts))
+                toast("Añadidos: " + addDomains(parts, allow))
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // ---------- plan, horario y dominios por aparato ----------
+
+    private fun expiryText(exp: Long): String {
+        if (exp <= 0L) return "sin vencimiento"
+        val now = System.currentTimeMillis() / 1000
+        val date = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.getDefault()).format(java.util.Date(exp * 1000))
+        if (exp <= now) return "VENCIDO el " + date
+        val left = (exp - now) / 86400
+        return "hasta " + date + " (quedan " + (if (left >= 1) left.toString() + " días" else "menos de 1 día") + ")"
+    }
+
+    private fun schedText(d: Dev): String = when (d.schedMode) {
+        1 -> Fmt.hm(d.schedStart) + " a " + Fmt.hm(d.schedEnd) + ", " + Fmt.days(d.schedDays)
+        2 -> "sin horario"
+        else -> if (st.schedOn) "global, " + Fmt.hm(st.schedStart) + " a " + Fmt.hm(st.schedEnd) + ", " + Fmt.days(st.schedDays) else "global (desactivado)"
+    }
+
+    private fun planDialog(mac: String) {
+        val d = st.devices()[mac] ?: return
+        val us = usage[mac] ?: Pair(0L, 0L)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        text(box, "Usado: " + Fmt.bytes(us.first + us.second) + " · Vigencia: " + expiryText(d.expiry), 12f, false, grey)
+        val e1 = EditText(this)
+        e1.hint = "Datos del plan: 500, 500mb, 2gb (vacío = sin cuota)"
+        e1.setSingleLine(true)
+        if (d.quotaMb > 0) e1.setText(d.quotaMb.toString() + "mb")
+        box.addView(e1)
+        val e2 = EditText(this)
+        e2.hint = "Renovar vigencia: días desde hoy (0 = quitar)"
+        e2.inputType = InputType.TYPE_CLASS_NUMBER
+        e2.setSingleLine(true)
+        box.addView(e2)
+        text(box, "Si dejas los días vacíos, la vigencia actual no cambia. Al vencer el plan o agotarse los datos se corta el internet de ese aparato.", 11f, false, grey)
+        val ck = android.widget.CheckBox(this)
+        ck.text = "Reiniciar el uso (plan nuevo)"
+        box.addView(ck)
+        val sv = ScrollView(this)
+        sv.addView(box)
+        AlertDialog.Builder(this)
+            .setTitle("Plan de " + (if (d.name.isEmpty()) mac else d.name))
+            .setView(sv)
+            .setPositiveButton("Guardar") { _, _ ->
+                val q = Fmt.parseMb(e1.text.toString())
+                val days = e2.text.toString().trim()
+                if (q == null) {
+                    toast("Cantidad no válida")
+                } else {
+                    val m = st.devices()
+                    val x = m[mac] ?: return@setPositiveButton
+                    x.quotaMb = q
+                    if (days.isNotEmpty()) {
+                        val n = days.toLongOrNull() ?: 0L
+                        x.expiry = if (n <= 0L) 0L else System.currentTimeMillis() / 1000 + n * 86400
+                    }
+                    st.saveDevices(m)
+                    markDirty()
+                    if (ck.isChecked) {
+                        thread {
+                            Root.runAsset(this, "reset.sh", mac)
+                            runOnUiThread { apply() }
+                        }
+                    } else {
+                        apply()
+                    }
+                }
+            }
+            .setNeutralButton("Añadir más datos") { _, _ -> addDataDialog(mac) }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun addDataDialog(mac: String) {
+        val d = st.devices()[mac] ?: return
+        val us = usage[mac] ?: Pair(0L, 0L)
+        val e = EditText(this)
+        e.hint = "Datos a añadir: 500, 500mb, 2gb"
+        e.setSingleLine(true)
+        val e2 = EditText(this)
+        e2.hint = "Días extra de vigencia (opcional)"
+        e2.inputType = InputType.TYPE_CLASS_NUMBER
+        e2.setSingleLine(true)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        text(box, if (d.quotaMb > 0) "Plan actual: " + Fmt.quota(d.quotaMb) + ", usado " + Fmt.bytes(us.first + us.second) + "." else "Ahora no tiene cuota. Lo que añadas será lo que le queda desde este momento.", 12f, false, grey)
+        box.addView(e)
+        box.addView(e2)
+        text(box, "Se suma al plan actual; no borra lo que ya usó. Si tenía el internet cortado por falta de datos, vuelve en unos segundos.", 11f, false, grey)
+        AlertDialog.Builder(this)
+            .setTitle("Añadir datos")
+            .setView(box)
+            .setPositiveButton("Añadir") { _, _ ->
+                val add = Fmt.parseMb(e.text.toString())
+                val extra = e2.text.toString().trim().toLongOrNull() ?: 0L
+                if (add == null || add <= 0) {
+                    toast("Cantidad no válida")
+                } else {
+                    val m = st.devices()
+                    val x = m[mac] ?: return@setPositiveButton
+                    val usedMb = ((us.first + us.second) / 1048576L).toInt() + 1
+                    x.quotaMb = if (x.quotaMb > 0) x.quotaMb + add else usedMb + add
+                    if (extra > 0) {
+                        val base = if (x.expiry > System.currentTimeMillis() / 1000) x.expiry else System.currentTimeMillis() / 1000
+                        x.expiry = base + extra * 86400
+                    }
+                    st.saveDevices(m)
+                    markDirty()
+                    apply()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    /** Selector de horario reutilizable: dos horas y siete días. */
+    private class SchedUi(val view: LinearLayout, val get: () -> Triple<Int, Int, Int>)
+
+    private fun schedUi(start0: Int, end0: Int, days0: Int, onChange: () -> Unit): SchedUi {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        var start = start0
+        var end = end0
+        var days = days0
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        val b1 = Button(this)
+        val b2 = Button(this)
+        b1.isAllCaps = false
+        b2.isAllCaps = false
+        b1.text = "Desde " + Fmt.hm(start)
+        b2.text = "Hasta " + Fmt.hm(end)
+        b1.setOnClickListener {
+            android.app.TimePickerDialog(this, { _, hh, mm ->
+                start = hh * 60 + mm
+                b1.text = "Desde " + Fmt.hm(start)
+                onChange()
+            }, start / 60, start % 60, true).show()
+        }
+        b2.setOnClickListener {
+            android.app.TimePickerDialog(this, { _, hh, mm ->
+                end = hh * 60 + mm
+                b2.text = "Hasta " + Fmt.hm(end)
+                onChange()
+            }, end / 60, end % 60, true).show()
+        }
+        row.addView(b1, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(b2, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(row)
+        val dr = LinearLayout(this)
+        dr.orientation = LinearLayout.HORIZONTAL
+        val labels = listOf("L", "M", "X", "J", "V", "S", "D")
+        for (i in labels.indices) {
+            val c = android.widget.CheckBox(this)
+            c.text = labels[i]
+            c.isChecked = (days shr i) and 1 == 1
+            c.setOnCheckedChangeListener { _, v ->
+                days = if (v) days or (1 shl i) else days and (1 shl i).inv()
+                onChange()
+            }
+            dr.addView(c, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        box.addView(dr)
+        text(box, "Si la hora de inicio y de fin son iguales, el horario cubre todo el día. Si el fin es menor que el inicio, el horario cruza la medianoche.", 11f, false, grey)
+        return SchedUi(box) { Triple(start, end, days) }
+    }
+
+    private fun scheduleDialog(mac: String) {
+        val d = st.devices()[mac] ?: return
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val rg = android.widget.RadioGroup(this)
+        val r0 = android.widget.RadioButton(this)
+        r0.text = "Usar el horario global"
+        r0.id = View.generateViewId()
+        val r1 = android.widget.RadioButton(this)
+        r1.text = "Horario propio"
+        r1.id = View.generateViewId()
+        val r2 = android.widget.RadioButton(this)
+        r2.text = "Sin horario (siempre permitido)"
+        r2.id = View.generateViewId()
+        rg.addView(r0)
+        rg.addView(r1)
+        rg.addView(r2)
+        rg.check(when (d.schedMode) { 1 -> r1.id; 2 -> r2.id; else -> r0.id })
+        box.addView(rg)
+        val ui = schedUi(d.schedStart, d.schedEnd, d.schedDays) { }
+        box.addView(ui.view)
+        val sv = ScrollView(this)
+        sv.addView(box)
+        AlertDialog.Builder(this)
+            .setTitle("Horario de " + (if (d.name.isEmpty()) mac else d.name))
+            .setView(sv)
+            .setPositiveButton("Guardar") { _, _ ->
+                val m = st.devices()
+                val x = m[mac] ?: return@setPositiveButton
+                val t = ui.get()
+                x.schedMode = if (rg.checkedRadioButtonId == r1.id) 1 else if (rg.checkedRadioButtonId == r2.id) 2 else 0
+                x.schedStart = t.first
+                x.schedEnd = t.second
+                x.schedDays = if (t.third == 0) 127 else t.third
+                st.saveDevices(m)
+                markDirty()
+                apply()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun devDomainsDialog(mac: String) {
+        val d = st.devices()[mac] ?: return
+        val e = EditText(this)
+        e.hint = "Un dominio por línea"
+        e.minLines = 6
+        e.gravity = Gravity.TOP
+        e.setText(d.domains.split(",").filter { it.isNotBlank() }.joinToString("\n"))
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        text(box, "Estos dominios se bloquean solo para este aparato (además de la lista general). Incluyen sus subdominios.", 12f, false, grey)
+        box.addView(e, LinearLayout.LayoutParams(-1, -2))
+        val sv = ScrollView(this)
+        sv.addView(box)
+        AlertDialog.Builder(this)
+            .setTitle("Dominios de " + (if (d.name.isEmpty()) mac else d.name))
+            .setView(sv)
+            .setPositiveButton("Guardar") { _, _ ->
+                val list = LinkedHashSet<String>()
+                for (x in e.text.toString().split(Regex("[\\s,;]+"))) {
+                    val c = cleanDomain(x)
+                    if (c != null && list.size < 100) list.add(c)
+                }
+                val m = st.devices()
+                m[mac]?.domains = list.joinToString(",")
+                st.saveDevices(m)
+                markDirty()
+                renderDevices()
             }
             .setNegativeButton("Cancelar", null)
             .show()
@@ -774,6 +1070,21 @@ class MainActivity : Activity() {
         text(c1, "Velocidad máxima por aparato (KB/s)", 12f, false, grey)
         rateEdit = edit(c1, st.rateKb.toString(), "300", true)
         text(c1, "Referencia: 300 KB/s = 0.30 MB/s · 500 KB/s = 0.50 MB/s · 1000 KB/s = 1 MB/s. El A12 como repetidor da unos 1.9 a 3.1 MB/s (1900 a 3100 KB/s) en total.", 11f, false, grey)
+
+        val cs = card()
+        text(cs, "Horario de internet global", 16f, true)
+        text(cs, "Los aparatos solo tienen internet dentro de este horario. Cada aparato puede usar el global, uno propio o ninguno (botón \"Horario\" en Dispositivos). Usa la hora y los días del teléfono.", 12f, false, grey)
+        sw(cs, "Activar horario global", st.schedOn) { st.schedOn = it }
+        val gs = schedUi(st.schedStart, st.schedEnd, st.schedDays) { }
+        cs.addView(gs.view)
+        cs.addView(btn("Guardar horario global", false) {
+            val t = gs.get()
+            st.schedStart = t.first
+            st.schedEnd = t.second
+            st.schedDays = if (t.third == 0) 127 else t.third
+            markDirty()
+            toast("Horario guardado. Toca \"Aplicar cambios\".")
+        })
 
         val c2 = card()
         text(c2, "Interfaz del hotspot", 16f, true)

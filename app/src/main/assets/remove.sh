@@ -4,7 +4,7 @@ IF=swlan0; VIF=tun0; VPN_TABLE=200
 [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 pkill -f 'hotspot-[f]ilter'
 rm -f /data/adb/service.d/hotspot-filter.sh
-for c in HSDNS HSVPN HSBLK HSRATE HSACC; do
+for c in HSDNS HSVPN HSBLK HSRATE HSACC HSVPNA; do
   while iptables -D FORWARD -j $c 2>/dev/null; do :; done
 done
 while iptables -D INPUT -j HSDNS 2>/dev/null; do :; done
@@ -14,8 +14,11 @@ for T in iptables ip6tables; do
   while $T -D FORWARD -i "$IF" -j HSFILTER 2>/dev/null; do :; done
   $T -F HSFILTER 2>/dev/null; $T -X HSFILTER 2>/dev/null
 done
-for c in HSDNS HSVPN HSBLK HSRATE HSACC; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
+for c in HSDNS HSVPN HSBLK HSRATE HSACC HSVPNA; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
 iptables -t nat -F HSDNSNAT 2>/dev/null; iptables -t nat -X HSDNSNAT 2>/dev/null
 ip rule show | grep -q "^5000:" && ip rule del pref 5000 2>/dev/null
+ip rule show | grep -q "^4999:" && ip rule del pref 4999 2>/dev/null
+while iptables -t mangle -D FORWARD -o "$VIF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+ip route flush table 201 2>/dev/null
 ip route flush table "$VPN_TABLE" 2>/dev/null
 echo OK

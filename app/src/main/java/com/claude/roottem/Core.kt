@@ -6,7 +6,15 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** Ajustes por aparato. rateKb 0 = límite global; quotaMb 0 = sin cuota. */
-class Dev(var name: String, var rateKb: Int, var quotaMb: Int)
+class Dev(var name: String, var rateKb: Int, var quotaMb: Int) {
+    var enabled = true
+    var schedMode = 0          // 0 = horario global, 1 = propio, 2 = sin horario
+    var schedStart = 480       // minutos desde medianoche
+    var schedEnd = 1320
+    var schedDays = 127        // bit 0 = lunes ... bit 6 = domingo
+    var expiry = 0L            // epoch en segundos; 0 = sin vigencia
+    var domains = ""           // dominios bloqueados solo para este aparato, separados por coma
+}
 
 class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("roottem", Context.MODE_PRIVATE)
@@ -28,6 +36,28 @@ class Store(ctx: Context) {
     var dirty: Boolean
         get() = b("dirty", false)
         set(v) = putB("dirty", v)
+
+    // Horario global
+    var schedOn: Boolean
+        get() = b("schedOn", false)
+        set(v) = putB("schedOn", v)
+    var schedStart: Int
+        get() = p.getInt("schedStart", 480)
+        set(v) = p.edit().putInt("schedStart", v).apply()
+    var schedEnd: Int
+        get() = p.getInt("schedEnd", 1320)
+        set(v) = p.edit().putInt("schedEnd", v).apply()
+    var schedDays: Int
+        get() = p.getInt("schedDays", 127)
+        set(v) = p.edit().putInt("schedDays", v).apply()
+
+    fun allowDomains(): LinkedHashSet<String> {
+        val r = LinkedHashSet<String>()
+        for (l in s("allowDomains", "").split("\n")) if (l.isNotBlank()) r.add(l.trim())
+        return r
+    }
+
+    fun saveAllowDomains(d: Collection<String>) = put("allowDomains", d.joinToString("\n"))
 
     // Dominios
     var dnsBlock: Boolean
@@ -73,18 +103,28 @@ class Store(ctx: Context) {
         for (line in s("macs", "").split("\n")) {
             if (line.isBlank()) continue
             val a = line.split("|")
-            m[a[0]] = Dev(
+            val d = Dev(
                 a.getOrElse(1) { "" },
                 a.getOrElse(2) { "0" }.toIntOrNull() ?: 0,
                 a.getOrElse(3) { "0" }.toIntOrNull() ?: 0
             )
+            d.enabled = a.getOrElse(4) { "1" } != "0"
+            d.schedMode = a.getOrElse(5) { "0" }.toIntOrNull() ?: 0
+            d.schedStart = a.getOrElse(6) { "480" }.toIntOrNull() ?: 480
+            d.schedEnd = a.getOrElse(7) { "1320" }.toIntOrNull() ?: 1320
+            d.schedDays = a.getOrElse(8) { "127" }.toIntOrNull() ?: 127
+            d.expiry = a.getOrElse(9) { "0" }.toLongOrNull() ?: 0L
+            d.domains = a.getOrElse(10) { "" }
+            m[a[0]] = d
         }
         return m
     }
 
     fun saveDevices(m: Map<String, Dev>) {
         val t = m.entries.joinToString("\n") {
-            it.key + "|" + it.value.name.replace("\n", " ").replace("|", "/") + "|" + it.value.rateKb + "|" + it.value.quotaMb
+            it.key + "|" + it.value.name.replace("\n", " ").replace("|", "/") + "|" + it.value.rateKb + "|" + it.value.quotaMb +
+                "|" + (if (it.value.enabled) 1 else 0) + "|" + it.value.schedMode + "|" + it.value.schedStart +
+                "|" + it.value.schedEnd + "|" + it.value.schedDays + "|" + it.value.expiry + "|" + it.value.domains
         }
         put("macs", t)
     }
@@ -102,6 +142,26 @@ object Mac {
 }
 
 object Fmt {
+    /** Convierte "500", "500mb", "2g", "1.5gb" a MB. */
+    fun parseMb(raw: String): Int? {
+        val t = raw.trim().lowercase().replace(" ", "")
+        if (t.isEmpty()) return 0
+        val mult = if (t.endsWith("gb") || t.endsWith("g")) 1024.0 else 1.0
+        val num = t.removeSuffix("gb").removeSuffix("mb").removeSuffix("g").removeSuffix("m")
+        val v = num.toDoubleOrNull() ?: return null
+        if (v < 0) return null
+        val mb = Math.round(v * mult)
+        return if (mb > 10000000L) null else mb.toInt()
+    }
+
+    fun hm(min: Int): String = String.format("%02d:%02d", min / 60, min % 60)
+
+    fun days(mask: Int): String {
+        if (mask == 127) return "todos los días"
+        val n = listOf("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+        return n.filterIndexed { i, _ -> (mask shr i) and 1 == 1 }.joinToString(" ")
+    }
+
     fun bytes(b: Long): String = when {
         b >= 1073741824L -> String.format("%.2f GB", b / 1073741824.0)
         b >= 1048576L -> String.format("%.1f MB", b / 1048576.0)
@@ -168,12 +228,26 @@ object ConfGen {
                 "BLOCK_DOT=" + (if (st.blockDot) 1 else 0) + "\n" +
                 "REDIR_DNS=" + (if (st.redirDns) 1 else 0) + "\n" +
                 "REDIR_PORT=" + st.redirPort + "\n" +
+                "SCHED_ON=" + (if (st.schedOn) 1 else 0) + "\n" +
+                "SCHED_START=" + st.schedStart + "\n" +
+                "SCHED_END=" + st.schedEnd + "\n" +
+                "SCHED_DAYS=" + st.schedDays + "\n" +
                 "AGH_AUTO=" + (if (st.aghAuto) 1 else 0) + "\n" +
                 "AGH_DIR='" + st.aghDir + "'\n"
         )
         File(dir, "devices.conf").writeText(
-            st.devices().entries.joinToString("") { it.key + " " + it.value.rateKb + " " + it.value.quotaMb + "\n" }
+            st.devices().entries.joinToString("") {
+                val v = it.value
+                it.key + " " + v.rateKb + " " + v.quotaMb + " " + (if (v.enabled) 1 else 0) + " " + v.schedMode + " " +
+                    v.schedStart + " " + v.schedEnd + " " + v.schedDays + " " + v.expiry + "\n"
+            }
         )
+        File(dir, "devdom.conf").writeText(
+            st.devices().entries.joinToString("") { e ->
+                e.value.domains.split(",").filter { it.isNotBlank() }.joinToString("") { d -> e.key + " " + d.trim() + "\n" }
+            }
+        )
+        File(dir, "allow.conf").writeText(st.allowDomains().joinToString("") { it + "\n" })
         File(dir, "domains.conf").writeText(st.domains().joinToString("") { it + "\n" })
         Root.asset(ctx, "hotspot-filter.sh")
         val apply = Root.asset(ctx, "apply.sh")

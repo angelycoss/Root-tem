@@ -26,3 +26,4 @@ script permanente en `/data/adb/service.d/hotspot-filter.sh`.
 ## Historial
 - 0.0.1: primera versión. Lista blanca (añadir, eliminar, desde conectados), límite KB/s por aparato, estado, aplicar, ver reglas, quitar todo, arranque automático.
 - 0.0.2: pestañas (Inicio, Dispositivos, Dominios, VPN, Ajustes); límite de velocidad global configurable y por aparato; uso de datos por aparato y cuota con corte de internet; lista de conectados con "Autorizar"; bloqueo de dominios (listas, pegar, presets) y opción AdGuard Home; sección VPN con enrutado del hotspot y kill switch; el servicio ahora lee su configuración de archivos.
+- 0.0.3: arreglo del hotspot por VPN (cadena HSVPNA que acepta el reenvío por la VPN, ruta de vuelta tabla 201, ajuste MSS); interruptor de internet por aparato; horario global y por aparato; dominios bloqueados por aparato; dominios permitidos sin acceso (global); plan por aparato con vigencia, añadir datos y corte automático al vencer.
