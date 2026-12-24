@@ -11,10 +11,11 @@ pkill -f 'hotspot-[f]ilter'
 for T in iptables ip6tables; do
   while $T -D FORWARD -i "$OLDIF" -j HSFILTER 2>/dev/null; do :; done
 done
-for f in settings.conf devices.conf domains.conf devdom.conf allow.conf; do
+for f in settings.conf devices.conf domains.conf devdom.conf allow.conf bypass.conf; do
   cp "$S/$f" "$D/$f" || { echo "ERROR: no se pudo copiar $f"; exit 1; }
 done
 touch "$D/usage.db"
+cp "$S/kick.sh" "$D/kick.sh" && chmod 755 "$D/kick.sh"
 cp "$S/hotspot-filter.sh" "$SD/hotspot-filter.sh" || { echo "ERROR: no se pudo instalar"; exit 1; }
 chmod 755 "$SD/hotspot-filter.sh"
 sh "$SD/hotspot-filter.sh" now

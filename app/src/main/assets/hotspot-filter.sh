@@ -5,12 +5,12 @@ mkdir -p "$D"
 LOG="$D/log"
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 20000 ] && : > "$LOG"
 NOW="$1"
-P_CONF=""; P_NET=""; P_BLK=""; P_ALLOW=""; CNT=0
+P_CONF=""; P_NET=""; P_BLK=""; P_ALLOW=""; P_BYP=""; P_IN=""; CNT=0
 
 load() {
   IF=swlan0; USE_RATE=1; RATE=300; VPN_ON=0; VIF=tun0; VPN_KILL=1; VPN_TABLE=200
   DNS_BLOCK=1; BLOCK_DOT=0; REDIR_DNS=0; REDIR_PORT=5353; AGH_AUTO=0; AGH_DIR=""
-  SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127
+  SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127; STRICT=0
   [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 }
 sig() { cat "$@" 2>/dev/null | md5sum | cut -d' ' -f1; }
@@ -69,26 +69,50 @@ resolve_ips() {
   mv -f "$D/ipmap.new" "$D/ipmap"
 }
 
-# ---- IP de los dominios permitidos sin acceso (se refrescan cada 5 min) ----
-resolve_allow() {
-  rm -f "$D/allow.ips.new"
-  if [ -s "$D/allow.conf" ]; then
+# ---- IP de listas de dominios (permitidos sin acceso / fuera de la VPN), cada 5 min ----
+# $1 = archivo de dominios, $2 = archivo de IP resultante, $3 = maximo de lineas
+resolve_list() {
+  C="$D/$1"; O="$D/$2"; N=${3:-80}
+  rm -f "$O.new"
+  if [ -s "$C" ]; then
     while read d; do
       case "$d" in ''|\#*) continue;; esac
+      case "$d" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$d $d" >> "$O.new"; continue;;
+      esac
       for h in "$d" "www.$d"; do
         l=$(ping -c 1 -W 2 "$h" 2>/dev/null | head -1)
         a=${l#*\(}; a=${a%%\)*}
-        case "$a" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$d $a" >> "$D/allow.ips.new";; esac
+        case "$a" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$d $a" >> "$O.new";; esac
       done
-    done < "$D/allow.conf"
+    done < "$C"
   fi
-  cat "$D/allow.ips" "$D/allow.ips.new" 2>/dev/null | grep -v '^$' | sort -u > "$D/allow.ips.m"
-  : > "$D/allow.ips.t"
+  cat "$O" "$O.new" 2>/dev/null | grep -v '^$' | sort -u > "$O.m"
+  : > "$O.t"
   while read d a; do
-    grep -qx "$d" "$D/allow.conf" 2>/dev/null && echo "$d $a" >> "$D/allow.ips.t"
-  done < "$D/allow.ips.m"
-  tail -n 80 "$D/allow.ips.t" > "$D/allow.ips"
-  rm -f "$D/allow.ips.m" "$D/allow.ips.t" "$D/allow.ips.new"
+    grep -qx "$d" "$C" 2>/dev/null && echo "$d $a" >> "$O.t"
+  done < "$O.m"
+  tail -n "$N" "$O.t" > "$O"
+  rm -f "$O.m" "$O.t" "$O.new"
+}
+resolve_all() {
+  resolve_list allow.conf allow.ips 80
+  resolve_list bypass.conf bypass.ips 150
+}
+
+# ---- nombres de los aparatos (nombre DHCP, el mismo del Mobile Hotspot) ----
+collect_names() {
+  { dumpsys network_stack 2>/dev/null; dumpsys tethering 2>/dev/null; } | head -c 400000 | grep -i 'hostname' | while read -r line; do
+    m=$(echo "$line" | grep -oiE '([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 | tr 'A-Z' 'a-z')
+    n=$(echo "$line" | grep -oiE 'hostname[=:] *[^,}() ]+' | head -1 | sed 's/^[Hh]ostname[=:] *//')
+    [ -n "$m" ] && [ -n "$n" ] && [ "$n" != "null" ] && echo "$m $n"
+  done > "$D/names.new"
+  while read m n; do
+    grep -v "^$m " "$D/names.db" > "$D/names.tmp" 2>/dev/null
+    echo "$m $n" >> "$D/names.tmp"
+    mv -f "$D/names.tmp" "$D/names.db"
+  done < "$D/names.new"
+  rm -f "$D/names.new"
 }
 
 # ---- política por aparato: apagado, horario, vigencia y cuota ----
@@ -106,7 +130,7 @@ policy_check() {
   H=$(date +%H); MI=$(date +%M); DOW=$(date +%u)
   NMIN=$(( ${H#0} * 60 + ${MI#0} ))
   : > "$D/blocked.new"
-  while read M R Q EN SM SS SE SD EXP rest; do
+  while read M R Q EN SM SS SE SD EXP BYP rest; do
     [ -z "$M" ] && continue
     reason=""
     [ "$EN" = "0" ] && reason=off
@@ -127,6 +151,14 @@ policy_check() {
     fi
     [ -n "$reason" ] && echo "$M $reason" >> "$D/blocked.new"
   done < "$D/devices.conf"
+  : > "$D/kick.new"
+  while read KM KU; do
+    [ -z "$KM" ] && continue
+    [ "${KU:-0}" -gt "$NTS" ] || continue
+    echo "$KM $KU" >> "$D/kick.new"
+    grep -q "^$KM " "$D/blocked.new" || echo "$KM expulsado" >> "$D/blocked.new"
+  done < "$D/kick.db"
+  mv -f "$D/kick.new" "$D/kick.db"
   mv -f "$D/blocked.new" "$D/blocked"
 }
 
@@ -205,18 +237,47 @@ build_dns() {
     for p in udp tcp; do iptables -t nat -A HSDNSNAT -i "$IF" -p $p --dport 53 -j REDIRECT --to-ports "$REDIR_PORT"; done
   fi
 }
+upstream_if() {
+  ip route show table all 2>/dev/null | grep '^default' | grep -v "dev $VIF" | grep -v "dev $IF" | grep -o 'dev [^ ]*' | head -1 | cut -d' ' -f2
+}
+bypass_targets() { cut -d' ' -f2 "$D/bypass.ips" 2>/dev/null | sort -u; }
 build_vpn_chain() {
   iptables -F HSVPN; iptables -F HSVPNA
   if [ "$VPN_ON" = "1" ]; then
+    UP=$(upstream_if)
+    BT=""; [ -n "$UP" ] && BT=$(bypass_targets)
     if [ "$VPN_KILL" = "1" ]; then
       iptables -A HSVPN -i "$IF" -o "$IF" -j RETURN
+      for t in $BT; do iptables -A HSVPN -i "$IF" -d "$t" -j RETURN; done
       iptables -A HSVPN -i "$IF" ! -o "$VIF" -j DROP
     fi
     # Android descarta lo que reenvia a una interfaz que no es su "upstream":
     # se acepta explicitamente (esta cadena va la ultima, tras el filtro).
     iptables -A HSVPNA -i "$IF" -o "$VIF" -j ACCEPT
     iptables -A HSVPNA -i "$VIF" -o "$IF" -m state --state ESTABLISHED,RELATED -j ACCEPT
+    if [ -n "$UP" ]; then
+      for t in $BT; do iptables -A HSVPNA -i "$IF" -o "$UP" -d "$t" -j ACCEPT; done
+      [ -n "$BT" ] && iptables -A HSVPNA -i "$UP" -o "$IF" -m state --state ESTABLISHED,RELATED -j ACCEPT
+    fi
   fi
+}
+build_bypass() {
+  while ip rule del pref 4990 2>/dev/null; do :; done
+  while ip rule del pref 4980 2>/dev/null; do :; done
+  [ "$VPN_ON" = "1" ] || return 0
+  UP=$(upstream_if)
+  [ -z "$UP" ] && return 0
+  BT=$(bypass_targets)
+  [ -z "$BT" ] && return 0
+  GW=$(ip route show table all 2>/dev/null | grep '^default' | grep "dev $UP" | grep -o 'via [^ ]*' | head -1 | cut -d' ' -f2)
+  if [ -n "$GW" ]; then ip route replace default via "$GW" dev "$UP" table 202 2>>"$LOG"; else ip route replace default dev "$UP" table 202 2>>"$LOG"; fi
+  iptables -t nat -C POSTROUTING -o "$UP" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$UP" -j MASQUERADE 2>>"$LOG"
+  # aparatos que NO quieren la exclusion: todo por la VPN
+  while read M R Q EN SM SS SE SD EXP BYP rest; do
+    [ "$BYP" = "0" ] || continue
+    dip=$(ipof "$M"); [ -n "$dip" ] && ip rule add from "$dip" lookup "$VPN_TABLE" pref 4980 2>>"$LOG"
+  done < "$D/devices.conf"
+  for t in $BT; do ip rule add iif "$IF" to "$t" lookup 202 pref 4990 2>>"$LOG"; done
 }
 vpn_clean() {
   ip rule show | grep -q "^5000:" && ip rule del pref 5000 2>/dev/null
@@ -225,6 +286,9 @@ vpn_clean() {
   while iptables -t mangle -D FORWARD -o "$VIF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
   ip route flush table "$VPN_TABLE" 2>/dev/null
   ip route flush table 201 2>/dev/null
+  while ip rule del pref 4990 2>/dev/null; do :; done
+  while ip rule del pref 4980 2>/dev/null; do :; done
+  ip route flush table 202 2>/dev/null
 }
 vpn_routes() {
   if [ "$VPN_ON" = "1" ]; then
@@ -246,17 +310,40 @@ vpn_routes() {
   fi
 }
 
+build_in() {
+  iptables -F HSIN
+  while read KM KU; do
+    [ -n "$KM" ] && iptables -A HSIN -i "$IF" -m mac --mac-source "$KM" -j DROP
+  done < "$D/kick.db"
+  if [ "$STRICT" = "1" ]; then
+    while read M R rest; do
+      [ -n "$M" ] && iptables -A HSIN -i "$IF" -m mac --mac-source "$M" -j RETURN
+    done < "$D/devices.conf"
+    iptables -A HSIN -i "$IF" -p udp --dport 67 -j RETURN
+    iptables -A HSIN -i "$IF" -j DROP
+  fi
+}
+strict_kick() {
+  [ "$STRICT" = "1" ] || return 0
+  while read m ip; do
+    grep -q "^$m " "$D/devices.conf" && continue
+    sh "$D/kick.sh" "$m" 0 >/dev/null 2>&1
+  done < "$D/ipmap"
+}
+
 # ---- enganches en FORWARD / INPUT / nat ----
 CH="HSDNS HSVPN HSBLK HSRATE HSACC HSVPNA"
 hooks_ok() {
   for c in $CH; do iptables -C FORWARD -j $c 2>/dev/null || return 1; done
   iptables -C INPUT -j HSDNS 2>/dev/null || return 1
+  iptables -C INPUT -j HSIN 2>/dev/null || return 1
   for T in $TS; do $T -C FORWARD -i "$IF" -j HSFILTER 2>/dev/null || return 1; done
   return 0
 }
 hook_all() {
   for c in $CH; do while iptables -D FORWARD -j $c 2>/dev/null; do :; done; done
   while iptables -D INPUT -j HSDNS 2>/dev/null; do :; done
+  while iptables -D INPUT -j HSIN 2>/dev/null; do :; done
   for T in $TS; do
     while $T -D FORWARD -i "$IF" -j HSFILTER 2>/dev/null; do :; done
   done
@@ -264,6 +351,7 @@ hook_all() {
   for T in $TS; do $T -I FORWARD 1 -i "$IF" -j HSFILTER; done
   for c in HSBLK HSVPN HSDNS; do iptables -I FORWARD 1 -j $c; done
   iptables -I INPUT 1 -j HSDNS
+  iptables -I INPUT 1 -j HSIN
 }
 agh_start() {
   [ "$AGH_AUTO" = "1" ] || return 0
@@ -274,32 +362,38 @@ agh_start() {
 
 cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
-  for c in $CH; do iptables -N $c 2>/dev/null; done
+  for c in $CH HSIN; do iptables -N $c 2>/dev/null; done
   iptables -t nat -N HSDNSNAT 2>/dev/null
-  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips; do touch "$D/$f"; done
-  S_ALLOW=$(sig "$D/allow.conf")
+  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips bypass.conf bypass.ips kick.db names.db; do touch "$D/$f"; done
+  S_ALLOW=$(sig "$D/allow.conf" "$D/bypass.conf")
   if [ "$S_ALLOW" != "$P_ALLOW" ] || [ $((CNT % 30)) -eq 0 ]; then
-    resolve_allow >/dev/null 2>&1 &
+    resolve_all >/dev/null 2>&1 &
     P_ALLOW="$S_ALLOW"
   fi
+  [ $((CNT % 3)) -eq 0 ] && collect_names >/dev/null 2>&1 &
   CNT=$((CNT+1))
   read_acc
   resolve_ips
   policy_check
-  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips")
+  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips" "$D/bypass.ips")
+  S_IN=$(sig "$D/kick.db" "$D/devices.conf" "$D/settings.conf")
+  S_BYP=$(sig "$D/bypass.ips" "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
   S_NET=$(sig "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
   S_BLK=$(sig "$D/blocked" "$D/ipmap" "$D/allow.ips")
   FIX=""
-  if ! hooks_ok; then FIX=1; P_CONF=""; P_NET=""; P_BLK=""; fi
+  if ! hooks_ok; then FIX=1; P_CONF=""; P_NET=""; P_BLK=""; P_IN=""; fi
   if [ "$S_CONF" != "$P_CONF" ]; then
     build_filter 2>>"$LOG"; build_dns 2>>"$LOG"; build_vpn_chain 2>>"$LOG"
     P_CONF="$S_CONF"; P_NET=""; P_BLK=""
   fi
   [ "$S_NET" != "$P_NET" ] && { build_rate 2>>"$LOG"; P_NET="$S_NET"; }
   [ "$S_BLK" != "$P_BLK" ] && { build_blk 2>>"$LOG"; P_BLK="$S_BLK"; }
+  [ "$S_IN" != "$P_IN" ] && { build_in 2>>"$LOG"; P_IN="$S_IN"; }
   [ -n "$FIX" ] && hook_all 2>>"$LOG"
   iptables -t nat -C PREROUTING -j HSDNSNAT 2>/dev/null || iptables -t nat -I PREROUTING 1 -j HSDNSNAT 2>>"$LOG"
   vpn_routes
+  if [ "$VPN_ON" = "1" ] && [ "$S_BYP" != "$P_BYP" ]; then build_bypass 2>>"$LOG"; P_BYP="$S_BYP"; fi
+  [ $((CNT % 2)) -eq 0 ] && strict_kick
   agh_start
 }
 

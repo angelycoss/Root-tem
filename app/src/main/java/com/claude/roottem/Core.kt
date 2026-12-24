@@ -14,6 +14,7 @@ class Dev(var name: String, var rateKb: Int, var quotaMb: Int) {
     var schedDays = 127        // bit 0 = lunes ... bit 6 = domingo
     var expiry = 0L            // epoch en segundos; 0 = sin vigencia
     var domains = ""           // dominios bloqueados solo para este aparato, separados por coma
+    var vpnBypass = true       // true = respeta la lista de exclusión de la VPN
 }
 
 class Store(ctx: Context) {
@@ -58,6 +59,24 @@ class Store(ctx: Context) {
     }
 
     fun saveAllowDomains(d: Collection<String>) = put("allowDomains", d.joinToString("\n"))
+
+    var strict: Boolean
+        get() = b("strict", false)
+        set(v) = putB("strict", v)
+    var kickMin: Int
+        get() = p.getInt("kickMin", 5)
+        set(v) = p.edit().putInt("kickMin", v).apply()
+    var maxClients: Int
+        get() = p.getInt("maxClients", 10)
+        set(v) = p.edit().putInt("maxClients", v).apply()
+
+    fun bypassList(): LinkedHashSet<String> {
+        val r = LinkedHashSet<String>()
+        for (l in s("bypass", "").split("\n")) if (l.isNotBlank()) r.add(l.trim())
+        return r
+    }
+
+    fun saveBypass(d: Collection<String>) = put("bypass", d.joinToString("\n"))
 
     // Dominios
     var dnsBlock: Boolean
@@ -115,6 +134,7 @@ class Store(ctx: Context) {
             d.schedDays = a.getOrElse(8) { "127" }.toIntOrNull() ?: 127
             d.expiry = a.getOrElse(9) { "0" }.toLongOrNull() ?: 0L
             d.domains = a.getOrElse(10) { "" }
+            d.vpnBypass = a.getOrElse(11) { "1" } != "0"
             m[a[0]] = d
         }
         return m
@@ -124,7 +144,7 @@ class Store(ctx: Context) {
         val t = m.entries.joinToString("\n") {
             it.key + "|" + it.value.name.replace("\n", " ").replace("|", "/") + "|" + it.value.rateKb + "|" + it.value.quotaMb +
                 "|" + (if (it.value.enabled) 1 else 0) + "|" + it.value.schedMode + "|" + it.value.schedStart +
-                "|" + it.value.schedEnd + "|" + it.value.schedDays + "|" + it.value.expiry + "|" + it.value.domains
+                "|" + it.value.schedEnd + "|" + it.value.schedDays + "|" + it.value.expiry + "|" + it.value.domains + "|" + (if (it.value.vpnBypass) 1 else 0)
         }
         put("macs", t)
     }
@@ -142,6 +162,9 @@ object Mac {
 }
 
 object Fmt {
+    /** "Galaxy-A15-de-Angel" -> "Galaxy A15 de Angel" */
+    fun pretty(n: String): String = if (n.contains(" ")) n else n.replace('-', ' ').replace('_', ' ')
+
     /** Convierte "500", "500mb", "2g", "1.5gb" a MB. */
     fun parseMb(raw: String): Int? {
         val t = raw.trim().lowercase().replace(" ", "")
@@ -228,6 +251,7 @@ object ConfGen {
                 "BLOCK_DOT=" + (if (st.blockDot) 1 else 0) + "\n" +
                 "REDIR_DNS=" + (if (st.redirDns) 1 else 0) + "\n" +
                 "REDIR_PORT=" + st.redirPort + "\n" +
+                "STRICT=" + (if (st.strict) 1 else 0) + "\n" +
                 "SCHED_ON=" + (if (st.schedOn) 1 else 0) + "\n" +
                 "SCHED_START=" + st.schedStart + "\n" +
                 "SCHED_END=" + st.schedEnd + "\n" +
@@ -239,7 +263,7 @@ object ConfGen {
             st.devices().entries.joinToString("") {
                 val v = it.value
                 it.key + " " + v.rateKb + " " + v.quotaMb + " " + (if (v.enabled) 1 else 0) + " " + v.schedMode + " " +
-                    v.schedStart + " " + v.schedEnd + " " + v.schedDays + " " + v.expiry + "\n"
+                    v.schedStart + " " + v.schedEnd + " " + v.schedDays + " " + v.expiry + " " + (if (v.vpnBypass) 1 else 0) + "\n"
             }
         )
         File(dir, "devdom.conf").writeText(
@@ -247,9 +271,11 @@ object ConfGen {
                 e.value.domains.split(",").filter { it.isNotBlank() }.joinToString("") { d -> e.key + " " + d.trim() + "\n" }
             }
         )
+        File(dir, "bypass.conf").writeText(st.bypassList().joinToString("") { it + "\n" })
         File(dir, "allow.conf").writeText(st.allowDomains().joinToString("") { it + "\n" })
         File(dir, "domains.conf").writeText(st.domains().joinToString("") { it + "\n" })
         Root.asset(ctx, "hotspot-filter.sh")
+        Root.asset(ctx, "kick.sh")
         val apply = Root.asset(ctx, "apply.sh")
         return Root.run("sh '" + apply + "' '" + dir.absolutePath + "'", 45)
     }

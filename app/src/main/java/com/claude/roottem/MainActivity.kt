@@ -34,6 +34,10 @@ class MainActivity : Activity() {
     private lateinit var connBox: LinearLayout
     private lateinit var domBox: LinearLayout
     private lateinit var allowBox: LinearLayout
+    private lateinit var bypassBox: LinearLayout
+    private lateinit var kickEdit: EditText
+    private lateinit var maxEdit: EditText
+    private var names = HashMap<String, String>()
     private lateinit var rateEdit: EditText
     private lateinit var ifaceEdit: EditText
     private lateinit var portEdit: EditText
@@ -350,6 +354,19 @@ class MainActivity : Activity() {
     // ---------- página: Dispositivos ----------
 
     private fun buildDevices() {
+        val c0 = card()
+        text(c0, "Acceso a la red", 16f, true)
+        sw(c0, "Solo dispositivos registrados", st.strict) { st.strict = it }
+        text(c0, "Si lo activas, cualquier aparato que no esté en la lista blanca es expulsado de la red y no puede volver a entrar (solo se le deja pedir una dirección para que la app vea su nombre). Si tu teléfono no permite desconectar aparatos a la fuerza, quedan sin ninguna conexión aunque sigan apareciendo conectados.", 12f, false, grey)
+        text(c0, "Minutos de bloqueo al expulsar a mano", 12f, true, grey).setPadding(0, dp(8), 0, 0)
+        kickEdit = EditText(this)
+        kickEdit.setSingleLine(true)
+        kickEdit.inputType = InputType.TYPE_CLASS_NUMBER
+        kickEdit.setText(st.kickMin.toString())
+        c0.addView(kickEdit)
+        c0.addView(btn("Usar nombres detectados en los aparatos sin nombre", false) { fillNames() })
+        c0.addView(btn("Diagnóstico de nombres", false) { namesDiag() })
+
         val c1 = card()
         text(c1, "Lista blanca", 16f, true)
         text(c1, "Solo estos aparatos tienen internet. Cada uno puede tener su límite de velocidad y su cuota de datos; al superar la cuota se le corta el internet.", 12f, false, grey)
@@ -375,6 +392,7 @@ class MainActivity : Activity() {
             val n = ArrayList<Neigh>()
             val u = HashMap<String, Pair<Long, Long>>()
             val b = HashMap<String, String>()
+            val nm = HashMap<String, String>()
             var sec = ""
             for (l in r.out.lines()) {
                 val t = l.trim()
@@ -394,6 +412,10 @@ class MainActivity : Activity() {
                         val p = t.split(" ")
                         if (p.size >= 3) u[p[0]] = Pair(p[1].toLongOrNull() ?: 0L, p[2].toLongOrNull() ?: 0L)
                     }
+                    "##NAMES" -> {
+                        val i = t.indexOf(' ')
+                        if (i > 0) nm[t.substring(0, i)] = t.substring(i + 1).trim()
+                    }
                     "##BLOCKED" -> {
                         val p = t.split(" ")
                         b[p[0]] = if (p.size > 1) p[1] else "cuota"
@@ -404,6 +426,7 @@ class MainActivity : Activity() {
                 neigh = n
                 usage = u
                 blocked = b
+                names = nm
                 renderDevices()
             }
         }
@@ -424,7 +447,8 @@ class MainActivity : Activity() {
             top.orientation = LinearLayout.HORIZONTAL
             top.gravity = Gravity.CENTER_VERTICAL
             val nameTv = TextView(this)
-            nameTv.text = if (d.name.isEmpty()) "Sin nombre" else d.name
+            val det = names[mac]
+            nameTv.text = if (d.name.isNotEmpty()) d.name else if (det != null) Fmt.pretty(det) + " (detectado)" else "Sin nombre"
             nameTv.textSize = 15f
             nameTv.setTypeface(null, Typeface.BOLD)
             top.addView(nameTv, LinearLayout.LayoutParams(0, -2, 1f))
@@ -478,6 +502,10 @@ class MainActivity : Activity() {
             row2.addView(small("Reiniciar uso", green) { resetUsage(mac) })
             row2.addView(small("Eliminar", red) { confirmDelete(mac, d.name) })
             box.addView(row2)
+            val row3 = LinearLayout(this)
+            row3.orientation = LinearLayout.HORIZONTAL
+            row3.addView(small("Expulsar ahora", red) { kickDevice(mac, if (d.name.isEmpty()) mac else d.name) })
+            box.addView(row3)
             devBox.addView(box)
         }
 
@@ -491,7 +519,8 @@ class MainActivity : Activity() {
             row.gravity = Gravity.CENTER_VERTICAL
             row.setPadding(0, dp(6), 0, dp(6))
             val ok = devs.containsKey(n.mac)
-            val name = devs[n.mac]?.name ?: ""
+            val det = names[n.mac]
+            val name = devs[n.mac]?.name?.takeIf { it.isNotEmpty() } ?: (if (det != null) Fmt.pretty(det) else "")
             val col = LinearLayout(this)
             col.orientation = LinearLayout.VERTICAL
             text(col, n.ip + (if (name.isNotEmpty()) "  ·  " + name else ""), 14f, true)
@@ -505,9 +534,12 @@ class MainActivity : Activity() {
                 row.addView(t)
             } else {
                 val b = small("Autorizar", orange) { editDevice(n.mac, "", Dev("", 0, 0), true) }
-                b.layoutParams = LinearLayout.LayoutParams(dp(110), dp(40))
+                b.layoutParams = LinearLayout.LayoutParams(dp(100), dp(40))
                 row.addView(b)
             }
+            val kb = small("Expulsar", red) { kickDevice(n.mac, if (name.isEmpty()) n.ip else name) }
+            kb.layoutParams = LinearLayout.LayoutParams(dp(90), dp(40))
+            row.addView(kb)
             connBox.addView(row)
         }
     }
@@ -524,7 +556,7 @@ class MainActivity : Activity() {
         box.addView(e1)
         val e2 = EditText(this)
         e2.hint = "Nombre (opcional)"
-        e2.setText(name0)
+        e2.setText(if (name0.isNotEmpty()) name0 else names[mac0]?.let { Fmt.pretty(it) } ?: "")
         e2.setSingleLine(true)
         box.addView(e2)
         val e3 = EditText(this)
@@ -532,6 +564,10 @@ class MainActivity : Activity() {
         e3.inputType = InputType.TYPE_CLASS_NUMBER
         if (d0.rateKb > 0) e3.setText(d0.rateKb.toString())
         box.addView(e3)
+        val cb = android.widget.CheckBox(this)
+        cb.text = "Aplicar la lista de exclusión de la VPN"
+        cb.isChecked = d0.vpnBypass
+        box.addView(cb)
         text(box, "1000 KB/s = 1 MB/s. Los datos del plan y la vigencia se cambian en \"Plan y datos\".", 11f, false, grey)
         val sv = ScrollView(this)
         sv.addView(box)
@@ -550,6 +586,7 @@ class MainActivity : Activity() {
                     val old = m[mac] ?: d0
                     old.name = e2.text.toString().trim()
                     old.rateKb = rate
+                    old.vpnBypass = cb.isChecked
                     m[mac] = old
                     st.saveDevices(m)
                     markDirty()
@@ -559,6 +596,69 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancelar", null)
             .show()
+    }
+
+    private fun kickDevice(mac: String, label: String) {
+        val min = kickEdit.text.toString().trim().toIntOrNull() ?: st.kickMin
+        val mins = if (min in 1..1440) min else 5
+        AlertDialog.Builder(this)
+            .setTitle("Expulsar")
+            .setMessage(label + "\n\nSe desconecta de la red y no podrá volver a entrar durante " + mins + " minutos.")
+            .setPositiveButton("Expulsar") { _, _ ->
+                st.kickMin = mins
+                thread {
+                    val r = Root.runAsset(this, "kick.sh", mac, (mins * 60).toString())
+                    runOnUiThread {
+                        val ok = r.out.contains("METHOD=hostapd_cli") || r.out.contains("METHOD=iw")
+                        toast(if (ok) "Expulsado." else "Bloqueado " + mins + " min. Este teléfono no permite desconectarlo a la fuerza: seguirá apareciendo conectado, pero sin red.")
+                        loadState()
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun fillNames() {
+        val m = st.devices()
+        var n = 0
+        for ((mac, d) in m) {
+            val det = names[mac]
+            if (d.name.isEmpty() && det != null) { d.name = Fmt.pretty(det); n++ }
+        }
+        if (n > 0) { st.saveDevices(m); renderDevices() }
+        toast(if (n > 0) "Nombres puestos: " + n else "No hay nombres nuevos detectados")
+    }
+
+    private fun namesDiag() {
+        thread {
+            val r = Root.runAsset(this, "names.sh")
+            runOnUiThread { dialogText("Nombres detectados", r.out.trim()) }
+        }
+    }
+
+    private fun applyMaxClients() {
+        val n = maxEdit.text.toString().trim().toIntOrNull()
+        if (n == null || n < 1 || n > 50) {
+            toast("Pon un número entre 1 y 50")
+            return
+        }
+        st.maxClients = n
+        thread {
+            val r = Root.runAsset(this, "maxclients.sh", n.toString())
+            runOnUiThread {
+                if (r.out.contains("NOFILE")) {
+                    info("No se pudo cambiar", "No encontré el archivo de ajustes del hotspot en este teléfono. Esta opción no está disponible aquí.")
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("Máximo cambiado a " + n)
+                        .setMessage(r.out.trim() + "\n\nReinicia el teléfono para que Android lea el ajuste. Si Android lo sobrescribe o el chip no admite más, volverá al valor anterior.")
+                        .setPositiveButton("Reiniciar ahora") { _, _ -> thread { Root.run("reboot") } }
+                        .setNegativeButton("Más tarde", null)
+                        .show()
+                }
+            }
+        }
     }
 
     private fun confirmDelete(mac: String, name: String) {
@@ -606,8 +706,8 @@ class MainActivity : Activity() {
         domBox = LinearLayout(this)
         domBox.orientation = LinearLayout.VERTICAL
         c1.addView(domBox)
-        c1.addView(btn("Añadir dominio", true) { addDomainDialog(false) })
-        c1.addView(btn("Pegar lista de dominios", false) { pasteDomains(false) })
+        c1.addView(btn("Añadir dominio", true) { addDomainDialog(0) })
+        c1.addView(btn("Pegar lista de dominios", false) { pasteDomains(0) })
         c1.addView(btn("Añadir lista: redes sociales", false) { addPreset(presetSocial) })
         c1.addView(btn("Añadir lista: anuncios y rastreo", false) { addPreset(presetAds) })
         c1.addView(btn("Vaciar lista", false) { st.saveDomains(emptyList()); markDirty(); renderDomains() })
@@ -619,8 +719,8 @@ class MainActivity : Activity() {
         allowBox = LinearLayout(this)
         allowBox.orientation = LinearLayout.VERTICAL
         cA.addView(allowBox)
-        cA.addView(btn("Permitir dominio", true) { addDomainDialog(true) })
-        cA.addView(btn("Pegar lista de dominios permitidos", false) { pasteDomains(true) })
+        cA.addView(btn("Permitir dominio", true) { addDomainDialog(1) })
+        cA.addView(btn("Pegar lista de dominios permitidos", false) { pasteDomains(1) })
         cA.addView(btn("Vaciar lista", false) { st.saveAllowDomains(emptyList()); markDirty(); renderDomains() })
         text(cA, "Cómo funciona: la app averigua las direcciones IP de cada dominio (y de su versión con www) cada 5 minutos y las deja pasar. Los sitios que usan muchas direcciones distintas (grandes redes de contenido) pueden cargar a medias; añade también los dominios auxiliares que use la página.", 11f, false, grey)
         val c2 = card()
@@ -662,6 +762,11 @@ class MainActivity : Activity() {
         renderDomList(allowBox, st.allowDomains(), "Ningún dominio permitido.") { d ->
             val x = st.allowDomains(); x.remove(d); st.saveAllowDomains(x)
         }
+        if (::bypassBox.isInitialized) {
+            renderDomList(bypassBox, st.bypassList(), "Sin exclusiones: todo sale por la VPN.") { d ->
+                val x = st.bypassList(); x.remove(d); st.saveBypass(x)
+            }
+        }
     }
 
     private fun renderDomList(box: LinearLayout, ds: Set<String>, empty: String, remove: (String) -> Unit) {
@@ -690,16 +795,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addDomains(list: List<String>, allow: Boolean = false): Int {
-        val s = if (allow) st.allowDomains() else st.domains()
+    private val ipRe = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}(/[0-9]{1,2})?$")
+
+    private fun cleanTarget(x: String): String? {
+        val t = x.trim()
+        return if (ipRe.matches(t)) t else cleanDomain(x)
+    }
+
+    private fun addDomains(list: List<String>, kind: Int = 0): Int {
+        val s = when (kind) { 1 -> st.allowDomains(); 2 -> st.bypassList(); else -> st.domains() }
         var n = 0
         for (x in list) {
-            val c = cleanDomain(x) ?: continue
+            val c = (if (kind == 2) cleanTarget(x) else cleanDomain(x)) ?: continue
             if (s.size >= 300) break
             if (s.add(c)) n++
         }
         if (n > 0) {
-            if (allow) st.saveAllowDomains(s) else st.saveDomains(s)
+            when (kind) { 1 -> st.saveAllowDomains(s); 2 -> st.saveBypass(s); else -> st.saveDomains(s) }
             markDirty()
             renderDomains()
         }
@@ -710,7 +822,7 @@ class MainActivity : Activity() {
         toast("Añadidos: " + addDomains(l))
     }
 
-    private fun addDomainDialog(allow: Boolean = false) {
+    private fun addDomainDialog(kind: Int = 0) {
         val e = EditText(this)
         e.hint = "ejemplo.com"
         e.setSingleLine(true)
@@ -719,16 +831,16 @@ class MainActivity : Activity() {
         box.setPadding(dp(20), dp(8), dp(20), 0)
         box.addView(e, LinearLayout.LayoutParams(-1, -2))
         AlertDialog.Builder(this)
-            .setTitle(if (allow) "Permitir dominio" else "Bloquear dominio")
+            .setTitle(when (kind) { 1 -> "Permitir dominio"; 2 -> "Excluir de la VPN"; else -> "Bloquear dominio" })
             .setView(box)
             .setPositiveButton("Añadir") { _, _ ->
-                if (addDomains(listOf(e.text.toString()), allow) == 0) toast("Dominio no válido o ya está en la lista")
+                if (addDomains(listOf(e.text.toString()), kind) == 0) toast("Dominio no válido o ya está en la lista")
             }
             .setNegativeButton("Cancelar", null)
             .show()
     }
 
-    private fun pasteDomains(allow: Boolean = false) {
+    private fun pasteDomains(kind: Int = 0) {
         val e = EditText(this)
         e.hint = "Un dominio por línea"
         e.minLines = 5
@@ -741,7 +853,7 @@ class MainActivity : Activity() {
             .setView(box)
             .setPositiveButton("Añadir") { _, _ ->
                 val parts = e.text.toString().split(Regex("[\\s,;]+"))
-                toast("Añadidos: " + addDomains(parts, allow))
+                toast("Añadidos: " + addDomains(parts, kind))
             }
             .setNegativeButton("Cancelar", null)
             .show()
@@ -1020,6 +1132,23 @@ class MainActivity : Activity() {
         c2.addView(btn("Detectar interfaz", false) { detectVpn() })
         c2.addView(btn("Comprobar VPN", false) { checkVpn() })
 
+        val cx = card()
+        text(cx, "Excluir de la VPN", 16f, true)
+        text(cx, "Dominios (o rangos de IP) que saldrán directo por Starlink aunque la VPN esté activa. Útil para páginas que fallan o van lentas con VPN. Se aplica a todos los aparatos; en \"Editar\" de un aparato puedes quitarle esta exclusión. Solo funciona con \"Enrutar hotspot por la VPN\" activado.", 12f, false, grey)
+        bypassBox = LinearLayout(this)
+        bypassBox.orientation = LinearLayout.VERTICAL
+        cx.addView(bypassBox)
+        cx.addView(btn("Añadir dominio o IP", true) { addDomainDialog(2) })
+        cx.addView(btn("Pegar lista", false) { pasteDomains(2) })
+        cx.addView(btn("Añadir lista: YouTube (dominios)", false) {
+            toast("Añadidos: " + addDomains(listOf("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com"), 2))
+        })
+        cx.addView(btn("Añadir lista: rangos de IP de Google/YouTube", false) {
+            toast("Añadidos: " + addDomains(listOf("74.125.0.0/16", "173.194.0.0/16", "172.217.0.0/16", "142.250.0.0/15", "216.58.192.0/19", "209.85.128.0/17", "108.177.0.0/17", "208.65.152.0/22", "208.117.224.0/19"), 2))
+        })
+        cx.addView(btn("Vaciar lista", false) { st.saveBypass(emptyList()); markDirty(); renderDomains() })
+        text(cx, "Aviso: los vídeos de YouTube salen de muchísimos servidores que cambian; por nombre la app solo conoce algunos, y por eso existe la lista de rangos de IP. Esos rangos son de Google en general (también Gmail, Búsqueda, Maps...), así que todo eso saldrá sin VPN. Saltarse la VPN no quita los anuncios de YouTube.", 11f, false, orange)
+
         val c3 = card()
         text(c3, "Ten en cuenta", 16f, true)
         text(c3, "• Velocidad: con VPN el A12 reparte unos 1 a 2 MB/s (1000 a 2000 KB/s) en total entre todos los aparatos.\n" +
@@ -1027,6 +1156,7 @@ class MainActivity : Activity() {
             "• Si cambias de servidor en Proton, la interfaz suele seguir siendo la misma.\n" +
             "• Con el kill switch activo y la VPN apagada, el hotspot no da internet. Es lo esperado.\n" +
             "• El DNS de los aparatos pasa por el A12: con AdGuard Home sus consultas también salen por la VPN.", 12f, false, grey)
+        renderDomains()
     }
 
     private fun detectVpn() {
@@ -1090,6 +1220,16 @@ class MainActivity : Activity() {
         text(c2, "Interfaz del hotspot", 16f, true)
         ifaceEdit = edit(c2, st.iface, "swlan0", false)
         text(c2, "Normalmente swlan0 en el Galaxy A12.", 11f, false, grey)
+
+        val cm = card()
+        text(cm, "Máximo de dispositivos del hotspot", 16f, true)
+        text(cm, "Sube el número de aparatos que acepta el Mobile Hotspot (hasta 50). Cambia el ajuste del sistema y hay que reiniciar el teléfono. Ojo: algunos modelos limitan los aparatos por el chip Wi-Fi y no aceptarán más de 8 a 10 por mucho que lo subas; en ese caso el cambio no tendrá efecto.", 12f, false, grey)
+        maxEdit = EditText(this)
+        maxEdit.setSingleLine(true)
+        maxEdit.inputType = InputType.TYPE_CLASS_NUMBER
+        maxEdit.setText(st.maxClients.toString())
+        cm.addView(maxEdit)
+        cm.addView(btn("Aplicar máximo de dispositivos", false) { applyMaxClients() })
 
         val c3 = card()
         text(c3, "Acerca de", 16f, true)
