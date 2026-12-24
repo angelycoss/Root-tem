@@ -2,6 +2,7 @@
 build/
 local.properties
 *.jks
+!keystore/roottem-public.jks
 *.keystore
 .idea/
 *.apk

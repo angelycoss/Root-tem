@@ -19,23 +19,22 @@ android {
         versionName = ver.getProperty("versionName").trim()
     }
 
-    val ksPath: String? = System.getenv("KEYSTORE_FILE")
+    // Clave PUBLICA a proposito: el keystore y su contraseña están en el repositorio
+    // (keystore/roottem-public.jks, contraseña "roottem-public", alias "roottem-public").
+    // Así todas las versiones llevan siempre la misma firma y se actualizan sin desinstalar.
     signingConfigs {
         create("release") {
-            if (ksPath != null && file(ksPath).exists()) {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEY_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
-            }
+            storeFile = rootProject.file("keystore/roottem-public.jks")
+            storePassword = "roottem-public"
+            keyAlias = "roottem-public"
+            keyPassword = "roottem-public"
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (ksPath != null && file(ksPath).exists())
-                signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

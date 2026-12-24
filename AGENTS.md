@@ -12,8 +12,7 @@ script permanente en `/data/adb/service.d/hotspot-filter.sh`.
 - Velocidades siempre en MB/s y KB/s.
 - Interfaz y textos en español; diseño ligero y simple.
 - Compilación solo con GitHub Actions (`.github/workflows/build.yml`); el usuario solo tiene el teléfono.
-- Firma: la misma clave siempre, en secretos de GitHub (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`).
-  Nunca pedir contraseñas ni tokens en el chat. Nunca subir el keystore al repo.
+- Firma: clave PÚBLICA a propósito (decisión del usuario): `keystore/roottem-public.jks`, contraseña `roottem-public`, alias `roottem-public`. Está en el repo y en `app/build.gradle.kts`; no cambiarla nunca, para que las actualizaciones se instalen encima. No hacen falta secretos de GitHub.
 - Cada entrega: verificar que compila, dar el enlace del APK (Releases) y no afirmar que funciona sin comprobarlo.
 - Archivos de máximo 24 MB.
 
