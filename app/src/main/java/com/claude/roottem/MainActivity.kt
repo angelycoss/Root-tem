@@ -60,6 +60,8 @@ class MainActivity : Activity() {
     private var domOpen = false
     private var seenMacs = ArrayList<String>()
     private var netday = ArrayList<LongArray>()
+    private lateinit var profBox: LinearLayout
+    private val profOpen = HashSet<String>()
     private lateinit var slowBox: LinearLayout
     private lateinit var ipBox: LinearLayout
     private lateinit var trafBox: LinearLayout
@@ -157,6 +159,15 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         st = Store(this)
+        if (!st.profInit) {
+            val l = st.profiles()
+            val rb = Prof("Roblox", true, 0)
+            for (d in Presets.roblox) rb.doms[d] = 1000
+            l.add(0, rb)
+            st.saveProfiles(l)
+            st.profInit = true
+            st.dirty = true
+        }
         val outer = LinearLayout(this)
         outer.orientation = LinearLayout.VERTICAL
         outer.setBackgroundColor(bg)
@@ -192,7 +203,7 @@ class MainActivity : Activity() {
         hs.isHorizontalScrollBarEnabled = false
         hs.addView(tabRow)
         outer.addView(hs)
-        val names = listOf("Inicio", "Dispositivos", "Tráfico", "Dominios", "VPN", "Ajustes")
+        val names = listOf("Inicio", "Dispositivos", "Tráfico", "Perfiles", "Dominios", "VPN", "Ajustes")
         for (i in names.indices) {
             val t = Button(this)
             t.text = names[i]
@@ -222,6 +233,7 @@ class MainActivity : Activity() {
         newPage(); buildHome()
         newPage(); buildDevices()
         newPage(); buildTraffic()
+        newPage(); buildProfiles()
         newPage(); buildDomains()
         newPage(); buildVpn()
         newPage(); buildSettings()
@@ -264,8 +276,9 @@ class MainActivity : Activity() {
             0 -> { refreshStatus(); loadState(); if (ipBox.childCount == 0) refreshIp() }
             1 -> loadState()
             2 -> loadTraffic()
-            3 -> { renderDomains(); refreshStatus() }
-            4 -> refreshStatus()
+            3 -> renderProfiles()
+            4 -> { renderDomains(); refreshStatus() }
+            5 -> refreshStatus()
         }
         refreshBanner()
     }
@@ -1813,6 +1826,200 @@ class MainActivity : Activity() {
         text(c3, "Root-tem v" + BuildConfig.VERSION_NAME + "\nRequiere root (Magisk). Los ajustes se guardan en /data/adb/roottem y el servicio en /data/adb/service.d/hotspot-filter.sh.", 12f, false, grey)
     }
 
+    // ---------- página: Perfiles ----------
+
+    private fun rateTxt(r: Int, pr: Int): String =
+        if (r > 0) Fmt.rate(r) else if (pr > 0) "usa la del perfil: " + Fmt.rate(pr) else "sin límite"
+
+    private fun buildProfiles() {
+        val c0 = card()
+        text(c0, "Perfiles de dominios", 16f, true)
+        text(c0, "Un perfil agrupa los dominios de una red social, un juego o un servicio. Puedes apagar o encender todo su tráfico, bajar la velocidad de todo el perfil o de cada dominio por separado. Los cambios se aplican con \"Aplicar cambios\".", 12f, false, grey)
+        text(c0, "La velocidad es por aparato y por dirección IP del dominio (subida y bajada). Un dominio con muchas IP que cambian (redes de contenido) se limita solo en parte. Apagar un perfil bloquea su DNS y corta las IP conocidas.", 11f, false, grey)
+        c0.addView(btn("Nuevo perfil", true) { newProfileDialog() })
+        c0.addView(btn("Añadir perfil de red social o juego", false) {
+            val names = ArrayList<String>()
+            names.add("Roblox (1 MB/s por dominio)")
+            names.addAll(Presets.social.keys)
+            AlertDialog.Builder(this).setTitle("Añadir perfil").setItems(names.toTypedArray()) { _, i ->
+                if (i == 0) addPreset2("Roblox", Presets.roblox, 1000)
+                else { val k = Presets.social.keys.toList()[i - 1]; addPreset2(k, Presets.social[k]!!, 0) }
+            }.setNegativeButton("Cancelar", null).show()
+        })
+        profBox = LinearLayout(this)
+        profBox.orientation = LinearLayout.VERTICAL
+        page.addView(profBox)
+    }
+
+    private fun addPreset2(name: String, doms: List<String>, rate: Int) {
+        val l = st.profiles()
+        var p = l.firstOrNull { it.name.equals(name, true) }
+        if (p == null) { p = Prof(name, true, 0); l.add(p) }
+        for (d in doms) if (!p.doms.containsKey(d)) p.doms[d] = rate
+        st.saveProfiles(l)
+        markDirty()
+        renderProfiles()
+    }
+
+    private fun mutProf(k: Int, f: (Prof) -> Unit) {
+        val l = st.profiles()
+        if (k !in l.indices) return
+        f(l[k])
+        st.saveProfiles(l)
+        markDirty()
+        renderProfiles()
+    }
+
+    private fun askRate(title: String, cur: Int, onOk: (Int) -> Unit) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val e = EditText(this)
+        e.inputType = InputType.TYPE_CLASS_NUMBER
+        e.hint = "KB/s (0 = sin límite)"
+        if (cur > 0) e.setText(cur.toString())
+        box.addView(e)
+        text(box, "100 KB/s = 0.10 MB/s · 500 KB/s = 0.50 MB/s · 1000 KB/s = 1 MB/s. Deja 0 o vacío para quitar el límite.", 11f, false, grey)
+        AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setPositiveButton("Guardar") { _, _ ->
+                val v = e.text.toString().trim().ifEmpty { "0" }.toIntOrNull()
+                if (v == null || (v != 0 && (v < 5 || v > 100000))) toast("Velocidad no válida (0, o de 5 a 100000 KB/s)")
+                else onOk(v)
+            }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun askText(title: String, hint: String, init: String, multi: Boolean, onOk: (String) -> Unit) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val e = EditText(this)
+        e.hint = hint
+        e.setText(init)
+        if (multi) { e.minLines = 4; e.gravity = Gravity.TOP } else e.setSingleLine(true)
+        box.addView(e)
+        AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setPositiveButton("Aceptar") { _, _ -> onOk(e.text.toString()) }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun newProfileDialog() {
+        askText("Nuevo perfil", "Nombre (ej. Facebook)", "", false) { n ->
+            val nm = n.trim()
+            if (nm.isEmpty() || nm.length > 40) { toast("Nombre no válido"); return@askText }
+            val l = st.profiles()
+            if (l.any { it.name.equals(nm, true) }) { toast("Ya existe un perfil con ese nombre"); return@askText }
+            l.add(Prof(nm, true, 0))
+            st.saveProfiles(l)
+            profOpen.add(nm)
+            markDirty()
+            renderProfiles()
+        }
+    }
+
+    private fun renderProfiles() {
+        if (!::profBox.isInitialized) return
+        profBox.removeAllViews()
+        val l = st.profiles()
+        if (l.isEmpty()) {
+            val c = LinearLayout(this)
+            c.orientation = LinearLayout.VERTICAL
+            c.setPadding(0, dp(16), 0, 0)
+            text(c, "Aún no hay perfiles.", 13f, false, grey)
+            profBox.addView(c)
+            return
+        }
+        for ((k, p) in l.withIndex()) {
+            val c = LinearLayout(this)
+            c.orientation = LinearLayout.VERTICAL
+            c.setPadding(dp(16), dp(14), dp(16), dp(14))
+            val bg = GradientDrawable()
+            bg.setColor(Color.WHITE)
+            bg.cornerRadius = dp(12).toFloat()
+            bg.setStroke(dp(1), if (p.enabled) Color.parseColor("#E0E4E0") else Color.parseColor("#E5A9A9"))
+            c.background = bg
+            val lp = LinearLayout.LayoutParams(-1, -2)
+            lp.topMargin = dp(12)
+            profBox.addView(c, lp)
+            text(c, p.name, 17f, true, if (p.enabled) green else red)
+            sw(c, "Tráfico activado", p.enabled) { v -> mutProf(k) { it.enabled = v } }
+            text(c, "Velocidad de todo el perfil: " + (if (p.rateKb > 0) Fmt.rate(p.rateKb) else "sin límite") + "  ·  " + p.doms.size + " dominios", 13f)
+            val r1 = LinearLayout(this)
+            r1.orientation = LinearLayout.HORIZONTAL
+            r1.addView(small("Velocidad del perfil", green) { askRate("Velocidad de " + p.name, p.rateKb) { v -> mutProf(k) { it.rateKb = v } } })
+            val open = profOpen.contains(p.name)
+            r1.addView(small(if (open) "Ocultar dominios" else "Ver dominios", green) {
+                if (open) profOpen.remove(p.name) else profOpen.add(p.name)
+                renderProfiles()
+            })
+            c.addView(r1)
+            if (open) {
+                val sorted = p.doms.entries.sortedBy { it.key }
+                for ((d, r) in sorted) {
+                    val row = LinearLayout(this)
+                    row.orientation = LinearLayout.HORIZONTAL
+                    row.gravity = Gravity.CENTER_VERTICAL
+                    row.setPadding(0, dp(6), 0, dp(2))
+                    val col = LinearLayout(this)
+                    col.orientation = LinearLayout.VERTICAL
+                    text(col, d, 13f, true)
+                    text(col, rateTxt(r, p.rateKb), 11f, false, grey)
+                    row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                    val b1 = small("Velocidad", green) { askRate(d, r) { v -> mutProf(k) { it.doms[d] = v } } }
+                    b1.layoutParams = LinearLayout.LayoutParams(dp(96), dp(38))
+                    val b2 = small("Quitar", red) { mutProf(k) { it.doms.remove(d) } }
+                    b2.layoutParams = LinearLayout.LayoutParams(dp(80), dp(38))
+                    row.addView(b1); row.addView(b2)
+                    c.addView(row)
+                }
+                val r2 = LinearLayout(this)
+                r2.orientation = LinearLayout.HORIZONTAL
+                r2.addView(small("Añadir dominio", orange) {
+                    askText("Añadir a " + p.name, "dominio o IP (ej. tiktok.com)", "", false) { x ->
+                        val t = cleanTarget(x)
+                        if (t == null) toast("Dominio no válido") else mutProf(k) { if (!it.doms.containsKey(t)) it.doms[t] = 0 }
+                    }
+                })
+                r2.addView(small("Pegar lista", orange) {
+                    askText("Pegar dominios en " + p.name, "uno por línea o separados por coma", "", true) { x ->
+                        var n = 0
+                        mutProf(k) { pf ->
+                            for (w in x.split(Regex("[\\s,;]+"))) {
+                                val t = cleanTarget(w) ?: continue
+                                if (!pf.doms.containsKey(t)) { pf.doms[t] = 0; n++ }
+                            }
+                        }
+                        toast(n.toString() + " dominios añadidos")
+                    }
+                })
+                c.addView(r2)
+                val r3 = LinearLayout(this)
+                r3.orientation = LinearLayout.HORIZONTAL
+                r3.addView(small("Velocidad a todos", orange) {
+                    askRate("Velocidad de cada dominio de " + p.name, 0) { v -> mutProf(k) { pf -> for (key in pf.doms.keys.toList()) pf.doms[key] = v } }
+                })
+                r3.addView(small("Renombrar", green) {
+                    askText("Renombrar perfil", "Nombre", p.name, false) { n ->
+                        val nm = n.trim()
+                        if (nm.isEmpty() || nm.length > 40) toast("Nombre no válido")
+                        else { profOpen.remove(p.name); profOpen.add(nm); mutProf(k) { it.name = nm } }
+                    }
+                })
+                c.addView(r3)
+            }
+            val r4 = LinearLayout(this)
+            r4.orientation = LinearLayout.HORIZONTAL
+            r4.addView(small("Eliminar perfil", red) {
+                AlertDialog.Builder(this).setTitle("Eliminar " + p.name).setMessage("Se borra el perfil y su lista de dominios.")
+                    .setPositiveButton("Eliminar") { _, _ ->
+                        val x = st.profiles(); if (k in x.indices) x.removeAt(k)
+                        st.saveProfiles(x); markDirty(); renderProfiles()
+                    }.setNegativeButton("Cancelar", null).show()
+            })
+            c.addView(r4)
+        }
+    }
+
     // ---------- página: Tráfico ----------
 
     private fun buildTraffic() {
@@ -1955,17 +2162,17 @@ class MainActivity : Activity() {
     private fun apply() {
         val kb = rateEdit.text.toString().trim().toIntOrNull()
         if (kb == null || kb < 10 || kb > 100000) {
-            show(5); toast("Velocidad global no válida (10 a 100000 KB/s)"); return
+            show(6); toast("Velocidad global no válida (10 a 100000 KB/s)"); return
         }
         val iface = ifaceEdit.text.toString().trim()
         val vif = vifEdit.text.toString().trim()
         val ifRe = Regex("^[A-Za-z0-9_.-]{2,15}$")
-        if (!ifRe.matches(iface)) { show(5); toast("Interfaz del hotspot no válida"); return }
-        if (!ifRe.matches(vif)) { show(4); toast("Interfaz de la VPN no válida"); return }
+        if (!ifRe.matches(iface)) { show(6); toast("Interfaz del hotspot no válida"); return }
+        if (!ifRe.matches(vif)) { show(5); toast("Interfaz de la VPN no válida"); return }
         val port = portEdit.text.toString().trim().toIntOrNull()
-        if (port == null || port < 1 || port > 65535) { show(3); toast("Puerto no válido"); return }
+        if (port == null || port < 1 || port > 65535) { show(4); toast("Puerto no válido"); return }
         val dir = aghEdit.text.toString().trim()
-        if (!Regex("^[A-Za-z0-9_./-]*$").matches(dir)) { show(3); toast("Ruta de AdGuard Home no válida"); return }
+        if (!Regex("^[A-Za-z0-9_./-]*$").matches(dir)) { show(4); toast("Ruta de AdGuard Home no válida"); return }
         val ups = trafUpEdit.text.toString().split(",").map { it.trim() }.filter { it.isNotEmpty() }
         if (ups.isEmpty() || ups.size > 3 || ups.any { !Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$").matches(it) }) { show(2); toast("DNS del registro no válido (hasta 3 IP separadas por coma)"); return }
         st.trafUp = ups.joinToString(",")

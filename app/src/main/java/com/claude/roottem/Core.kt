@@ -18,6 +18,36 @@ class Dev(var name: String, var rateKb: Int, var quotaMb: Int) {
     var icon = 0               // 0 móvil, 1 tablet, 2 TV, 3 PC, 4 otro
 }
 
+/** Perfil de dominios (una red social, un juego...). Velocidad 0 = sin límite / usa la del perfil. */
+class Prof(var name: String, var enabled: Boolean, var rateKb: Int) {
+    val doms = LinkedHashMap<String, Int>()
+}
+
+object Presets {
+    val roblox = listOf(
+        "roblox.com", "www.roblox.com", "rbxcdn.com", "ecsv2.roblox.com", "locale.roblox.com", "apis.roblox.com",
+        "realtime-signalr.roblox.com", "ephemeralcounters.api.roblox.com", "users.roblox.com", "friends.roblox.com",
+        "thumbnails.roblox.com", "assetdelivery.roblox.com", "tr.rbxcdn.com", "games.roblox.com", "voice.roblox.com",
+        "followings.roblox.com", "economy.roblox.com", "gamejoin.roblox.com", "notifications.roblox.com",
+        "gameinternationalization.roblox.com", "metrics.roblox.com", "tracing.roblox.com", "fts.rbxcdn.com",
+        "avatar.roblox.com", "groups.roblox.com", "contentdelivery.roblox.com", "clientsettingscdn.roblox.com",
+        "sc7.rbxcdn.com", "auth.roblox.com", "catalog.roblox.com", "presence.roblox.com", "128.116.0.0/17"
+    )
+    val social = linkedMapOf(
+        "TikTok" to listOf("tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "muscdn.com", "musical.ly", "byteoversea.com", "ibytedtos.com"),
+        "Facebook" to listOf("facebook.com", "fbcdn.net", "fb.com", "facebook.net", "fbsbx.com", "messenger.com"),
+        "Instagram" to listOf("instagram.com", "cdninstagram.com"),
+        "YouTube" to listOf("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "ggpht.com"),
+        "WhatsApp" to listOf("whatsapp.com", "whatsapp.net"),
+        "X (Twitter)" to listOf("twitter.com", "x.com", "twimg.com"),
+        "Snapchat" to listOf("snapchat.com", "sc-cdn.net", "snapkit.com"),
+        "Netflix" to listOf("netflix.com", "nflxvideo.net", "nflximg.net", "nflxso.net", "nflxext.com"),
+        "Twitch" to listOf("twitch.tv", "ttvnw.net", "jtvnw.net"),
+        "Telegram" to listOf("telegram.org", "t.me", "telegram.me"),
+        "Discord" to listOf("discord.com", "discordapp.com", "discord.gg", "discordapp.net")
+    )
+}
+
 class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("roottem", Context.MODE_PRIVATE)
 
@@ -116,6 +146,42 @@ class Store(ctx: Context) {
     var consDays: Int
         get() = p.getInt("consDays", 7)
         set(v) = p.edit().putInt("consDays", v).apply()
+
+    var profInit: Boolean
+        get() = b("profInit", false)
+        set(v) = putB("profInit", v)
+
+    fun profiles(): ArrayList<Prof> {
+        val r = ArrayList<Prof>()
+        try {
+            val arr = org.json.JSONArray(s("profiles", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val p = Prof(o.optString("n"), o.optBoolean("e", true), o.optInt("r", 0))
+                val ds = o.optJSONArray("d")
+                if (ds != null) for (j in 0 until ds.length()) {
+                    val x = ds.getJSONObject(j)
+                    p.doms[x.optString("h")] = x.optInt("r", 0)
+                }
+                r.add(p)
+            }
+        } catch (e: Exception) {
+        }
+        return r
+    }
+
+    fun saveProfiles(l: List<Prof>) {
+        val arr = org.json.JSONArray()
+        for (p in l) {
+            val o = org.json.JSONObject()
+            o.put("n", p.name); o.put("e", p.enabled); o.put("r", p.rateKb)
+            val ds = org.json.JSONArray()
+            for ((h, r) in p.doms) { val x = org.json.JSONObject(); x.put("h", h); x.put("r", r); ds.put(x) }
+            o.put("d", ds)
+            arr.put(o)
+        }
+        put("profiles", arr.toString())
+    }
 
     fun saveBypass(d: Collection<String>) = put("bypass", d.joinToString("\n"))
 
@@ -317,10 +383,24 @@ object ConfGen {
             }
         )
         File(dir, "bypass.conf").writeText(st.bypassList().joinToString("") { it + "\n" })
-        File(dir, "slow.conf").writeText(st.slowList().entries.joinToString("") { it.key + " " + it.value + "\n" })
-        File(dir, "slowd.conf").writeText(st.slowList().keys.joinToString("") { it + "\n" })
+        val slowSb = StringBuilder()
+        val slowSeen = LinkedHashSet<String>()
+        fun slowAdd(d: String, r: Int, g: String) { if (slowSeen.add(d)) slowSb.append(d).append(' ').append(r).append(' ').append(g).append('\n') }
+        val profs = st.profiles()
+        val offDomains = ArrayList<String>()
+        for ((k, pf) in profs.withIndex()) if (!pf.enabled) for (d in pf.doms.keys) { slowAdd(d, 0, "b" + k); if (!d.contains('/') && !d.matches(Regex("^[0-9.]+$"))) offDomains.add(d) }
+        for ((k, pf) in profs.withIndex()) if (pf.enabled) {
+            for ((j, e) in pf.doms.entries.withIndex()) {
+                if (e.value > 0) slowAdd(e.key, e.value, "i" + k + "x" + j)
+                else if (pf.rateKb > 0) slowAdd(e.key, pf.rateKb, "p" + k)
+            }
+        }
+        var gi = 0
+        for ((d, r) in st.slowList()) slowAdd(d, r, "g" + (gi++))
+        File(dir, "slow.conf").writeText(slowSb.toString())
+        File(dir, "slowd.conf").writeText(slowSeen.joinToString("") { it + "\n" })
         File(dir, "allow.conf").writeText(st.allowDomains().joinToString("") { it + "\n" })
-        File(dir, "domains.conf").writeText(st.domains().joinToString("") { it + "\n" })
+        File(dir, "domains.conf").writeText((st.domains() + offDomains).joinToString("") { it + "\n" })
         Root.asset(ctx, "hotspot-filter.sh")
         Root.asset(ctx, "kick.sh")
         val apply = Root.asset(ctx, "apply.sh")

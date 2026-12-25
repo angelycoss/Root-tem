@@ -148,7 +148,7 @@ resolve_list() {
 resolve_all() {
   resolve_list allow.conf allow.ips 80
   resolve_list bypass.conf bypass.ips 150
-  resolve_list slowd.conf slow.ips 150
+  resolve_list slowd.conf slow.ips 500
 }
 
 # ---- nombres de los aparatos (nombre DHCP, el mismo del Mobile Hotspot) ----
@@ -229,14 +229,18 @@ build_filter() {
 build_slow() {
   iptables -F HSSLOW
   [ -s "$D/slow.ips" ] || return 0
-  n=0
   while read d a; do
-    R=$(grep "^$d " "$D/slow.conf" | head -1 | cut -d' ' -f2)
+    set -- $(grep -F "$d " "$D/slow.conf" | head -1)
+    R=$2; G=$3
     case "$R" in ''|*[!0-9]*) continue;; esac
-    [ "$R" -ge 1 ] || continue
-    n=$((n+1))
-    iptables -A HSSLOW -o "$IF" -s "$a" -m hashlimit --hashlimit-name "sd$n" --hashlimit-mode dstip --hashlimit-above "${R}kb/s" --hashlimit-burst "${R}kb" -j DROP
-    iptables -A HSSLOW -i "$IF" -d "$a" -m hashlimit --hashlimit-name "su$n" --hashlimit-mode srcip --hashlimit-above "${R}kb/s" --hashlimit-burst "${R}kb" -j DROP
+    [ -n "$G" ] || continue
+    if [ "$R" = "0" ]; then
+      iptables -A HSSLOW -o "$IF" -s "$a" -j DROP
+      iptables -A HSSLOW -i "$IF" -d "$a" -j DROP
+    else
+      iptables -A HSSLOW -o "$IF" -s "$a" -m hashlimit --hashlimit-name "sd$G" --hashlimit-mode dstip --hashlimit-above "${R}kb/s" --hashlimit-burst "${R}kb" -j DROP
+      iptables -A HSSLOW -i "$IF" -d "$a" -m hashlimit --hashlimit-name "su$G" --hashlimit-mode srcip --hashlimit-above "${R}kb/s" --hashlimit-burst "${R}kb" -j DROP
+    fi
   done < "$D/slow.ips"
 }
 build_rate() {
