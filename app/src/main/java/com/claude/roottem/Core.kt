@@ -48,8 +48,8 @@ object Presets {
     )
 }
 
-class Store(ctx: Context) {
-    private val p = ctx.getSharedPreferences("roottem", Context.MODE_PRIVATE)
+class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
+    private val p = prefs ?: ctx.getSharedPreferences("roottem", Context.MODE_PRIVATE)
 
     private fun s(k: String, d: String) = p.getString(k, d) ?: d
     private fun put(k: String, v: String) = p.edit().putString(k, v).apply()
@@ -308,7 +308,10 @@ object Fmt {
 object Root {
     class Res(val code: Int, val out: String)
 
-    fun run(cmd: String, timeoutSec: Long = 30): Res {
+    fun run(cmd: String, timeoutSec: Long = 30): Res =
+        if (Remote.admin) Remote.runRemote(cmd, timeoutSec) else runLocal(cmd, timeoutSec)
+
+    fun runLocal(cmd: String, timeoutSec: Long = 30): Res {
         return try {
             val pr = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             val sb = StringBuilder()
@@ -336,16 +339,20 @@ object Root {
         return f.absolutePath
     }
 
-    fun runAsset(ctx: Context, name: String, vararg args: String): Res {
+    fun runAsset(ctx: Context, name: String, vararg args: String): Res =
+        if (Remote.admin) Remote.assetRemote(name, args) else runAssetLocal(ctx, name, *args)
+
+    fun runAssetLocal(ctx: Context, name: String, vararg args: String): Res {
         val path = asset(ctx, name)
         val a = args.joinToString("") { " '" + it.replace("'", "") + "'" }
-        return run("sh '" + path + "'" + a, 30)
+        return runLocal("sh '" + path + "'" + a, 30)
     }
 }
 
 /** Escribe los archivos de configuración que lee el servicio del teléfono. */
 object ConfGen {
     fun applyAll(ctx: Context, st: Store): Root.Res {
+        if (Remote.admin) return Remote.applyRemote()
         val dir = ctx.cacheDir
         File(dir, "settings.conf").writeText(
             "IF='" + st.iface + "'\n" +
@@ -422,8 +429,10 @@ object RootShell {
         inp = null
     }
 
+    fun exec(cmd: String): String? = if (Remote.admin) Remote.shellRemote(cmd) else execLocal(cmd)
+
     @Synchronized
-    fun exec(cmd: String): String? {
+    fun execLocal(cmd: String): String? {
         return try {
             if (proc == null) {
                 val p = ProcessBuilder("su").redirectErrorStream(true).start()

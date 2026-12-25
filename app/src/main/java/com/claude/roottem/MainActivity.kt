@@ -13,6 +13,7 @@ import android.widget.CheckBox
 import android.widget.Spinner
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -105,7 +106,15 @@ class MainActivity : Activity() {
 
     private val ticker = object : Runnable {
         override fun run() {
+            if (Remote.admin && Remote.ended) {
+                Remote.forget()
+                toast("El host terminó la sesión de administración.")
+                recreate()
+                return
+            }
             if (cur == 1 || cur == 0) loadState()
+            if (cur == 6 && ::hostBox.isInitialized) renderHost()
+            updateModeTag()
             netCheck()
             h.postDelayed(this, 6000)
         }
@@ -121,8 +130,16 @@ class MainActivity : Activity() {
     // ---------- círculo de internet ----------
 
     private fun updateDot() {
-        val ok = cbOk == true || pingOk == true
+        val ok = (cbOk == true && !Remote.admin) || pingOk == true
         val known = cbOk != null || pingOk != null
+        if (Remote.admin && !Remote.online) {
+            val g = GradientDrawable()
+            g.shape = GradientDrawable.OVAL
+            g.setColor(Color.parseColor("#C62828"))
+            netDot.background = g
+            netLabel.text = "Host sin conexión"
+            return
+        }
         val g = GradientDrawable()
         g.shape = GradientDrawable.OVAL
         g.setColor(if (!known) grey else if (ok) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
@@ -131,7 +148,7 @@ class MainActivity : Activity() {
     }
 
     private fun netCheck() {
-        if (cbOk == true) { pingOk = null; updateDot(); return }
+        if (cbOk == true && !Remote.admin) { pingOk = null; updateDot(); return }
         thread {
             val r = RootShell.exec("ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 && echo OK")
             if (r != null) pingOk = r.contains("OK")
@@ -140,6 +157,7 @@ class MainActivity : Activity() {
     }
 
     private fun watchNet() {
+        if (Remote.admin) return
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
@@ -156,9 +174,50 @@ class MainActivity : Activity() {
         }
     }
 
+    private var uiReady = false
+    private lateinit var modeTag: TextView
+    private lateinit var hostBox: LinearLayout
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        st = Store(this)
+        Remote.init(this)
+        if (Remote.admin) {
+            val tv = TextView(this)
+            tv.text = "Conectando con el host " + Remote.hostIp() + "..."
+            tv.textSize = 16f
+            tv.setPadding(dp(24), dp(80), dp(24), 0)
+            setContentView(tv)
+            thread {
+                val ok = Remote.loadPrefs()
+                runOnUiThread { if (ok) startUi() else showConnectError() }
+            }
+        } else startUi()
+    }
+
+    private fun showConnectError() {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(24), dp(60), dp(24), dp(24))
+        text(box, "Modo admin", 22f, true, Color.parseColor("#1565C0"))
+        text(box, "No se pudo conectar con el host " + Remote.hostIp() + ". Comprueba que este teléfono esté en la misma red (el hotspot del A12 u otra) y que el modo host esté activo.", 14f).setPadding(0, dp(10), 0, dp(10))
+        box.addView(btn("Reintentar", true) { recreate() })
+        box.addView(btn("Cerrar sesión de administración", false) {
+            thread {
+                val ok = Remote.close()
+                runOnUiThread {
+                    if (ok) recreate()
+                    else AlertDialog.Builder(this).setTitle("No se pudo avisar al host")
+                        .setMessage("La sesión seguirá abierta en el host hasta que la termines allí. ¿Olvidarla solo en este teléfono?")
+                        .setPositiveButton("Olvidar") { _, _ -> Remote.forget(); recreate() }
+                        .setNegativeButton("Cancelar", null).show()
+                }
+            }
+        })
+        setContentView(box)
+    }
+
+    private fun startUi() {
+        st = if (Remote.admin) Store(this, Remote.prefs) else Store(this)
         if (!st.profInit) {
             val l = st.profiles()
             val rb = Prof("Roblox", true, 0)
@@ -183,7 +242,16 @@ class MainActivity : Activity() {
         val trow = LinearLayout(this)
         trow.orientation = LinearLayout.HORIZONTAL
         trow.gravity = Gravity.CENTER_VERTICAL
-        trow.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        val left = LinearLayout(this)
+        left.orientation = LinearLayout.HORIZONTAL
+        left.gravity = Gravity.CENTER_VERTICAL
+        left.addView(title)
+        modeTag = TextView(this)
+        modeTag.textSize = 12f
+        modeTag.setTypeface(null, Typeface.BOLD)
+        modeTag.setPadding(dp(10), 0, 0, 0)
+        left.addView(modeTag)
+        trow.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
         netDot = View(this)
         trow.addView(netDot, LinearLayout.LayoutParams(dp(22), dp(22)))
         netLabel = TextView(this)
@@ -240,12 +308,37 @@ class MainActivity : Activity() {
         show(0)
         watchNet()
         netCheck()
+        updateModeTag()
+        if (!Remote.admin && HostCfg.enabled(this)) HostCfg.start(this)
+        uiReady = true
+        h.removeCallbacks(ticker)
+        h.removeCallbacks(meterTick)
+        h.postDelayed(ticker, 6000)
+        h.postDelayed(meterTick, 1000)
     }
 
     override fun onResume() {
         super.onResume()
-        h.postDelayed(ticker, 6000)
-        h.postDelayed(meterTick, 1000)
+        if (uiReady) {
+            h.removeCallbacks(ticker)
+            h.removeCallbacks(meterTick)
+            h.postDelayed(ticker, 6000)
+            h.postDelayed(meterTick, 1000)
+        }
+    }
+
+    private fun updateModeTag() {
+        if (!::modeTag.isInitialized) return
+        if (Remote.admin) {
+            modeTag.text = if (Remote.online) "Modo admin" else "Modo admin · sin conexión"
+            modeTag.setTextColor(Color.parseColor("#1565C0"))
+            modeTag.visibility = View.VISIBLE
+        } else if (HostCfg.enabled(this)) {
+            val sn = HostCfg.sidName(this)
+            modeTag.text = if (HostCfg.sid(this).isNotEmpty()) "Modo host · admin: " + sn else "Modo host"
+            modeTag.setTextColor(green)
+            modeTag.visibility = View.VISIBLE
+        } else modeTag.visibility = View.GONE
     }
 
     override fun onPause() {
@@ -604,22 +697,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun ipInfo(bind: String?): org.json.JSONObject? {
-        return try {
-            val so = java.net.Socket()
-            if (bind != null) so.bind(java.net.InetSocketAddress(java.net.InetAddress.getByName(bind), 0))
-            so.connect(java.net.InetSocketAddress("ip-api.com", 80), 7000)
-            so.soTimeout = 7000
-            so.getOutputStream().write("GET /json/?fields=status,country,regionName,city,isp,query HTTP/1.0\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n".toByteArray())
-            val txt = so.getInputStream().readBytes().toString(Charsets.UTF_8)
-            so.close()
-            val i = txt.indexOf("\r\n\r\n")
-            if (i < 0) null else org.json.JSONObject(txt.substring(i + 4)).takeIf { it.optString("status") == "success" }
-        } catch (e: Exception) {
-            null
-        }
-    }
-
     private fun ipLine(j: org.json.JSONObject?): String =
         if (j == null) "no se pudo obtener"
         else j.optString("query") + "\n" + listOf(j.optString("city"), j.optString("regionName"), j.optString("country")).filter { it.isNotBlank() }.joinToString(", ") +
@@ -631,16 +708,10 @@ class MainActivity : Activity() {
         val vpn = st.vpnOn
         val iface = st.iface
         thread {
-            val a = ipInfo(null)
-            var hot: org.json.JSONObject? = a
-            var hotNote = "sale por la misma conexión que el A12"
-            if (vpn && Regex("^[A-Za-z0-9_.-]{2,15}$").matches(iface)) {
-                hotNote = "sale por la VPN (medición experimental)"
-                val r = Root.run("HS=$(ip -4 addr show " + iface + " | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2); [ -n \"\$HS\" ] && ip rule add from \$HS lookup 200 pref 4971 && echo HS=\$HS")
-                val hs = r.out.lines().firstOrNull { it.startsWith("HS=") }?.substring(3)?.trim()
-                hot = if (hs != null) ipInfo(hs) else null
-                Root.run("ip rule del pref 4971")
-            }
+            val res = IpProbe.probe(vpn, iface)
+            val a = res.optJSONObject("a")
+            val hot = res.optJSONObject("hot")
+            val hotNote = res.optString("note")
             runOnUiThread {
                 ipBox.removeAllViews()
                 text(ipBox, "IP de Internet del A12 (Starlink)", 12f, true, green)
@@ -1770,7 +1841,125 @@ class MainActivity : Activity() {
 
     // ---------- página: Ajustes ----------
 
+    private fun plainEdit(parent: LinearLayout, value: String, hint: String): EditText {
+        val e = EditText(this)
+        e.setSingleLine(true)
+        e.hint = hint
+        e.setText(value)
+        parent.addView(e)
+        return e
+    }
+
+    private fun gatewayGuess(): String {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            val g = wm.dhcpInfo.gateway
+            if (g != 0) return (g and 0xff).toString() + "." + ((g shr 8) and 0xff) + "." + ((g shr 16) and 0xff) + "." + ((g shr 24) and 0xff)
+        } catch (e: Exception) {
+        }
+        return ""
+    }
+
+    private fun buildRemoteCard() {
+        val c = card()
+        val blue = Color.parseColor("#1565C0")
+        if (Remote.admin) {
+            text(c, "Modo admin", 16f, true, blue)
+            text(c, "Estás administrando el host " + Remote.hostIp() + (if (Remote.online) " (conectado)." else " (sin conexión ahora)."), 13f)
+            text(c, "Todo lo que cambies aquí se aplica en el Galaxy A12. Este teléfono no necesita root. La sesión NO se cierra sola: seguirá abierta aunque cierres la app o se corte la red, hasta que pulses el botón de abajo (o la termine el host).", 12f, false, grey).setPadding(0, dp(6), 0, 0)
+            c.addView(btn("Cerrar sesión de administración", true) {
+                AlertDialog.Builder(this).setTitle("Cerrar la sesión de administración")
+                    .setMessage("Se terminará la sesión en el host y este teléfono volverá a su modo normal.")
+                    .setPositiveButton("Cerrar sesión") { _, _ ->
+                        thread {
+                            val ok = Remote.close()
+                            runOnUiThread {
+                                if (ok) recreate()
+                                else AlertDialog.Builder(this).setTitle("No se pudo avisar al host")
+                                    .setMessage("La sesión seguirá abierta en el host hasta que la termines allí. ¿Olvidarla solo en este teléfono?")
+                                    .setPositiveButton("Olvidar") { _, _ -> Remote.forget(); recreate() }
+                                    .setNegativeButton("Cancelar", null).show()
+                            }
+                        }
+                    }.setNegativeButton("Cancelar", null).show()
+            })
+            return
+        }
+        text(c, "Modo host / Modo admin", 16f, true)
+        text(c, "Host: este teléfono (el A12 con root) deja que otro teléfono con Root-tem lo administre a distancia, por el hotspot o por cualquier red en la que estén los dos. Se mantiene activo en segundo plano con una notificación fija.", 12f, false, grey)
+        val hs = Switch(this)
+        hs.text = "Modo host"
+        hs.isChecked = HostCfg.enabled(this)
+        hs.setPadding(0, dp(6), 0, dp(6))
+        c.addView(hs)
+        hostBox = LinearLayout(this)
+        hostBox.orientation = LinearLayout.VERTICAL
+        c.addView(hostBox)
+        hs.setOnCheckedChangeListener { _, v ->
+            HostCfg.setEnabled(this, v)
+            if (v) {
+                HostCfg.start(this)
+                thread { RootShell.execLocal("dumpsys deviceidle whitelist +com.claude.roottem") }
+            } else {
+                HostCfg.endSession(this)
+                HostCfg.stop(this)
+            }
+            renderHost()
+            updateModeTag()
+        }
+        renderHost()
+        val d = card()
+        text(d, "Conectar como administrador", 16f, true, blue)
+        text(d, "Para administrar otro teléfono que tenga el modo host activo. Escribe su IP (en el hotspot del A12 suele ser la puerta de enlace) y el código de emparejamiento que muestra el host.", 12f, false, grey)
+        val ipE = plainEdit(d, Remote.lastIp().ifEmpty { gatewayGuess() }, "IP del host, por ejemplo 192.168.115.1")
+        val codeE = plainEdit(d, "", "Código de emparejamiento")
+        val nameE = plainEdit(d, Remote.lastName().ifEmpty { Build.MODEL }, "Nombre de este teléfono")
+        d.addView(btn("Conectar como administrador", true) {
+            val ip = ipE.text.toString().trim()
+            val code = codeE.text.toString().trim().uppercase().replace("-", "").replace(" ", "")
+            val nm = nameE.text.toString().trim().ifEmpty { Build.MODEL }
+            if (ip.isEmpty() || code.length < 8) { toast("Escribe la IP del host y el código."); return@btn }
+            if (HostCfg.enabled(this)) { toast("Apaga el modo host de este teléfono antes de administrar otro."); return@btn }
+            toast("Conectando...")
+            thread {
+                val r = Remote.connect(ip, code, nm)
+                runOnUiThread {
+                    if (r.first) recreate() else toast(r.second)
+                }
+            }
+        })
+    }
+
+    private fun renderHost() {
+        if (!::hostBox.isInitialized) return
+        hostBox.removeAllViews()
+        if (!HostCfg.enabled(this)) return
+        val g = grey
+        val code = HostCfg.fmt(HostCfg.secret(this))
+        text(hostBox, "Código de emparejamiento", 12f, false, g)
+        val t = text(hostBox, code, 22f, true, green)
+        t.setTextIsSelectable(true)
+        text(hostBox, "Puerto " + HostCfg.PORT + " · IP de este teléfono:", 12f, false, g)
+        val ips = HostCfg.ips()
+        text(hostBox, if (ips.isEmpty()) "(sin red)" else ips.joinToString("\n"), 13f)
+        val sid = HostCfg.sid(this)
+        text(hostBox, if (sid.isEmpty()) "Sesión de administración: ninguna." else "Sesión de administración abierta por: " + HostCfg.sidName(this) + ". No se cierra sola.", 13f, true, if (sid.isEmpty()) g else Color.parseColor("#1565C0")).setPadding(0, dp(8), 0, 0)
+        if (sid.isNotEmpty()) hostBox.addView(btn("Terminar sesión de administración", false) {
+            HostCfg.endSession(this)
+            toast("Sesión terminada.")
+            renderHost()
+            updateModeTag()
+        })
+        hostBox.addView(btn("Nuevo código (cierra la sesión)", false) {
+            HostCfg.newSecret(this)
+            renderHost()
+            updateModeTag()
+        })
+        text(hostBox, "No compartas el código: quien lo tenga y esté en la misma red puede cambiar la configuración y ejecutar órdenes como root en este teléfono.", 11f, false, g).setPadding(0, dp(6), 0, 0)
+    }
+
     private fun buildSettings() {
+        buildRemoteCard()
         val c1 = card()
         text(c1, "Límite de velocidad global", 16f, true)
         text(c1, "Se aplica a cada aparato que no tenga su propio límite, en subida y en bajada.", 12f, false, grey)
