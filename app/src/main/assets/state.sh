@@ -8,4 +8,8 @@ echo "##BLOCKED"
 cat "$D/blocked" 2>/dev/null
 echo "##NAMES"
 cat "$D/names.db" 2>/dev/null
+echo "##SEEN"
+cat "$D/seen.db" 2>/dev/null
+echo "##NETDAY"
+tail -n 35 "$D/netday.db" 2>/dev/null
 echo "##END"

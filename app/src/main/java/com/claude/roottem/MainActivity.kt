@@ -51,6 +51,15 @@ class MainActivity : Activity() {
     private lateinit var portEdit: EditText
     private lateinit var aghEdit: EditText
     private lateinit var vifEdit: EditText
+    private lateinit var homeConn: LinearLayout
+    private lateinit var consBox: LinearLayout
+    private lateinit var speedBox: LinearLayout
+    private lateinit var histBox: LinearLayout
+    private lateinit var histBtn: Button
+    private var histOpen = false
+    private var domOpen = false
+    private var seenMacs = ArrayList<String>()
+    private var netday = ArrayList<LongArray>()
     private lateinit var slowBox: LinearLayout
     private lateinit var ipBox: LinearLayout
     private lateinit var trafBox: LinearLayout
@@ -94,7 +103,7 @@ class MainActivity : Activity() {
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (cur == 1) loadState()
+            if (cur == 1 || cur == 0) loadState()
             netCheck()
             h.postDelayed(this, 6000)
         }
@@ -252,7 +261,7 @@ class MainActivity : Activity() {
         }
         scroll.scrollTo(0, 0)
         when (i) {
-            0 -> { refreshStatus(); if (ipBox.childCount == 0) refreshIp() }
+            0 -> { refreshStatus(); loadState(); if (ipBox.childCount == 0) refreshIp() }
             1 -> loadState()
             2 -> loadTraffic()
             3 -> { renderDomains(); refreshStatus() }
@@ -432,6 +441,31 @@ class MainActivity : Activity() {
         }
         paintSrc()
 
+        val chc = card()
+        text(chc, "Conectados ahora", 16f, true)
+        homeConn = LinearLayout(this)
+        homeConn.orientation = LinearLayout.VERTICAL
+        chc.addView(homeConn)
+
+        val cco = card()
+        text(cco, "Consumo de internet del A12", 16f, true)
+        text(cco, "Total que ha movido el teléfono por Wi-Fi y por datos móviles (incluye lo que reparte el hotspot).", 12f, false, grey)
+        val consRow = LinearLayout(this)
+        consRow.orientation = LinearLayout.HORIZONTAL
+        val cb7 = small("1 semana", green) { st.consDays = 7; renderHome() }
+        val cb30 = small("1 mes", green) { st.consDays = 30; renderHome() }
+        consRow.addView(cb7); consRow.addView(cb30)
+        cco.addView(consRow)
+        consBox = LinearLayout(this)
+        consBox.orientation = LinearLayout.VERTICAL
+        cco.addView(consBox)
+
+        val csp = card()
+        text(csp, "Velocidad de la semana", 16f, true)
+        speedBox = LinearLayout(this)
+        speedBox.orientation = LinearLayout.VERTICAL
+        csp.addView(speedBox)
+
         val c2 = card()
         text(c2, "Cómo se usa", 16f, true)
         text(c2, "1. Dispositivos: añade las MAC permitidas, pon límites de velocidad y de datos.\n" +
@@ -443,6 +477,73 @@ class MainActivity : Activity() {
         text(c3, "Herramientas", 16f, true)
         c3.addView(btn("Ver reglas activas y contadores", false) { showRules() })
         c3.addView(btn("Quitar todo (desactivar filtros)", false) { confirmRemove() })
+    }
+
+    private fun renderHome() {
+        if (!::homeConn.isInitialized) return
+        homeConn.removeAllViews()
+        val devs = st.devices()
+        if (neigh.isEmpty()) text(homeConn, "Ningún aparato conectado.", 13f, false, grey)
+        for (n in neigh) {
+            val d = devs[n.mac]
+            val det = names[n.mac]
+            val nm = d?.name?.takeIf { it.isNotEmpty() } ?: (if (det != null) Fmt.pretty(det) else n.mac)
+            val r = LinearLayout(this)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.setPadding(0, dp(3), 0, dp(3))
+            val dt = TextView(this)
+            dt.text = "●  "
+            dt.setTextColor(if (d != null) green else orange)
+            r.addView(dt)
+            val t = TextView(this)
+            t.text = nm + "  ·  " + n.ip + (if (d == null) "  (sin permiso)" else "")
+            t.textSize = 13f
+            r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            homeConn.addView(r)
+        }
+        // consumo
+        consBox.removeAllViews()
+        val days = st.consDays
+        val cal = java.util.Calendar.getInstance()
+        cal.add(java.util.Calendar.DAY_OF_YEAR, -(days - 1))
+        val cut = java.text.SimpleDateFormat("yyyyMMdd").format(cal.time).toLong()
+        var wr = 0L; var wt = 0L; var mr = 0L; var mt = 0L
+        var actS = 0L; var actD = 0L; var actU = 0L; var maxD = 0L; var maxU = 0L
+        var has = false
+        for (x in netday) {
+            if (x[0] < cut) continue
+            has = true
+            wr += x[1]; wt += x[2]; mr += x[3]; mt += x[4]
+        }
+        val cut7c = java.util.Calendar.getInstance()
+        cut7c.add(java.util.Calendar.DAY_OF_YEAR, -6)
+        val cut7 = java.text.SimpleDateFormat("yyyyMMdd").format(cut7c.time).toLong()
+        var has7 = false
+        for (x in netday) {
+            if (x[0] < cut7) continue
+            has7 = true
+            actS += x[5]; actD += x[6]; actU += x[7]
+            if (x[8] > maxD) maxD = x[8]
+            if (x[9] > maxU) maxU = x[9]
+        }
+        if (!has) {
+            text(consBox, "Aún no hay datos. El registro empieza al aplicar los cambios con esta versión.", 13f, false, grey).setPadding(0, dp(8), 0, 0)
+        } else {
+            text(consBox, "Últimos " + (if (days == 7) "7 días" else "30 días"), 12f, true, grey).setPadding(0, dp(8), 0, 0)
+            text(consBox, "Wi-Fi:  ↓ " + Fmt.bytes(wr) + "   ↑ " + Fmt.bytes(wt), 14f)
+            text(consBox, "Datos móviles:  ↓ " + Fmt.bytes(mr) + "   ↑ " + Fmt.bytes(mt), 14f)
+            text(consBox, "Total: " + Fmt.bytes(wr + wt + mr + mt), 16f, true, green)
+        }
+        speedBox.removeAllViews()
+        if (!has7 || actS <= 0L) {
+            text(speedBox, "Aún no hay datos de velocidad.", 13f, false, grey)
+        } else {
+            text(speedBox, "Promedio de bajada: " + speedText(actD.toDouble() / actS), 14f, true)
+            text(speedBox, "Promedio de subida: " + speedText(actU.toDouble() / actS), 14f)
+            text(speedBox, "Máxima de bajada: " + speedText(maxD.toDouble()), 14f, true, green)
+            text(speedBox, "Máxima de subida: " + speedText(maxU.toDouble()), 14f, false, green)
+            text(speedBox, "El promedio cuenta solo los momentos en que había tráfico. Las máximas son el promedio de ventanas de unos 10 segundos, así que un pico muy corto puede quedar por debajo.", 11f, false, grey)
+        }
     }
 
     private fun paintSrc() {
@@ -584,28 +685,6 @@ class MainActivity : Activity() {
     // ---------- página: Dispositivos ----------
 
     private fun buildDevices() {
-        val c0 = card()
-        text(c0, "Acceso a la red", 16f, true)
-        sw(c0, "Solo dispositivos registrados", st.strict) { st.strict = it }
-        text(c0, "Si lo activas, cualquier aparato que no esté en la lista blanca es expulsado de la red y no puede volver a entrar (solo se le deja pedir una dirección para que la app vea su nombre). Si tu teléfono no permite desconectar aparatos a la fuerza, quedan sin ninguna conexión aunque sigan apareciendo conectados.", 12f, false, grey)
-        text(c0, "Minutos de bloqueo al expulsar a mano", 12f, true, grey).setPadding(0, dp(8), 0, 0)
-        kickEdit = EditText(this)
-        kickEdit.setSingleLine(true)
-        kickEdit.inputType = InputType.TYPE_CLASS_NUMBER
-        kickEdit.setText(st.kickMin.toString())
-        c0.addView(kickEdit)
-        c0.addView(btn("Usar nombres detectados en los aparatos sin nombre", false) { fillNames() })
-        c0.addView(btn("Diagnóstico de nombres", false) { namesDiag() })
-
-        val c1 = card()
-        text(c1, "Lista blanca", 16f, true)
-        text(c1, "Solo estos aparatos tienen internet. Cada uno puede tener su límite de velocidad y su cuota de datos; al superar la cuota se le corta el internet.", 12f, false, grey)
-        devBox = LinearLayout(this)
-        devBox.orientation = LinearLayout.VERTICAL
-        c1.addView(devBox)
-        c1.addView(btn("Añadir MAC", true) { editDevice("", "", Dev("", 0, 0), true) })
-        c1.addView(btn("Reiniciar el uso de todos", false) { resetUsage("all") })
-
         val c2 = card()
         text(c2, "Conectados ahora", 16f, true)
         text(c2, "Se actualiza solo cada pocos segundos.", 12f, false, grey)
@@ -623,6 +702,8 @@ class MainActivity : Activity() {
             val u = HashMap<String, Pair<Long, Long>>()
             val b = HashMap<String, String>()
             val nm = HashMap<String, String>()
+            val seenL = ArrayList<String>()
+            val nd = ArrayList<LongArray>()
             var sec = ""
             for (l in r.out.lines()) {
                 val t = l.trim()
@@ -646,6 +727,15 @@ class MainActivity : Activity() {
                         val i = t.indexOf(' ')
                         if (i > 0) nm[t.substring(0, i)] = t.substring(i + 1).trim()
                     }
+                    "##SEEN" -> { Mac.norm(t)?.let { seenL.add(it) } }
+                    "##NETDAY" -> {
+                        val p = t.split(" ")
+                        if (p.size >= 10) {
+                            val a = LongArray(10)
+                            for (k in 0 until 10) a[k] = p[k].toLongOrNull() ?: 0L
+                            nd.add(a)
+                        }
+                    }
                     "##BLOCKED" -> {
                         val p = t.split(" ")
                         b[p[0]] = if (p.size > 1) p[1] else "cuota"
@@ -657,8 +747,97 @@ class MainActivity : Activity() {
                 usage = u
                 blocked = b
                 names = nm
+                seenMacs = seenL
+                netday = nd
+                updateHistory()
                 renderDevices()
+                renderHome()
             }
+        }
+        val cH = card()
+        text(cH, "Historial de conectados", 16f, true)
+        text(cH, "Aparatos que se han conectado alguna vez a tu red (sin fechas). Desde aquí puedes darles permiso de internet.", 12f, false, grey)
+        histBtn = btn("Ver historial", false) { histOpen = !histOpen; renderHistory() }
+        cH.addView(histBtn)
+        histBox = LinearLayout(this)
+        histBox.orientation = LinearLayout.VERTICAL
+        cH.addView(histBox)
+
+        val c0 = card()
+        text(c0, "Acceso a la red", 16f, true)
+        sw(c0, "Solo dispositivos registrados", st.strict) { st.strict = it }
+        text(c0, "Si lo activas, cualquier aparato que no esté en la lista blanca es expulsado de la red y no puede volver a entrar (solo se le deja pedir una dirección para que la app vea su nombre). Si tu teléfono no permite desconectar aparatos a la fuerza, quedan sin ninguna conexión aunque sigan apareciendo conectados.", 12f, false, grey)
+        text(c0, "Minutos de bloqueo al expulsar a mano", 12f, true, grey).setPadding(0, dp(8), 0, 0)
+        kickEdit = EditText(this)
+        kickEdit.setSingleLine(true)
+        kickEdit.inputType = InputType.TYPE_CLASS_NUMBER
+        kickEdit.setText(st.kickMin.toString())
+        c0.addView(kickEdit)
+        c0.addView(btn("Usar nombres detectados en los aparatos sin nombre", false) { fillNames() })
+        c0.addView(btn("Diagnóstico de nombres", false) { namesDiag() })
+
+        val c1 = card()
+        text(c1, "Lista blanca", 16f, true)
+        text(c1, "Solo estos aparatos tienen internet, ordenados de más a menos consumo. Cada uno puede tener su límite de velocidad y su cuota de datos; al superar la cuota se le corta el internet.", 12f, false, grey)
+        devBox = LinearLayout(this)
+        devBox.orientation = LinearLayout.VERTICAL
+        c1.addView(devBox)
+        c1.addView(btn("Añadir MAC", true) { editDevice("", "", Dev("", 0, 0), true) })
+        c1.addView(btn("Reiniciar el uso de todos", false) { resetUsage("all") })
+
+    }
+
+    private fun updateHistory() {
+        val hh = st.hist()
+        val devs = st.devices()
+        val all = LinkedHashSet<String>()
+        all.addAll(seenMacs)
+        for (n in neigh) all.add(n.mac)
+        var ch = false
+        for (m in all) {
+            val nm = devs[m]?.name?.takeIf { it.isNotEmpty() } ?: names[m]?.let { Fmt.pretty(it) } ?: hh[m] ?: ""
+            if (!hh.containsKey(m) || hh[m] != nm) { hh[m] = nm; ch = true }
+        }
+        if (ch) st.saveHist(hh)
+    }
+
+    private fun renderHistory() {
+        histBox.removeAllViews()
+        val hh = st.hist()
+        histBtn.text = (if (histOpen) "Ocultar historial" else "Ver historial") + " (" + hh.size + ")"
+        if (!histOpen) return
+        if (hh.isEmpty()) {
+            text(histBox, "Aún no hay aparatos en el historial.", 13f, false, grey).setPadding(0, dp(8), 0, 0)
+            return
+        }
+        val devs = st.devices()
+        for ((m, nm) in hh.entries.sortedBy { (if (it.value.isEmpty()) "~" else it.value.lowercase()) }.map { Pair(it.key, it.value) }) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(0, dp(6), 0, dp(6))
+            val ok = devs.containsKey(m)
+            val ic = DevIcon(this, devs[m]?.icon ?: 0)
+            val iclp = LinearLayout.LayoutParams(dp(44), dp(44))
+            iclp.rightMargin = dp(10)
+            row.addView(ic, iclp)
+            val col = LinearLayout(this)
+            col.orientation = LinearLayout.VERTICAL
+            text(col, if (nm.isEmpty()) "Sin nombre" else nm, 14f, true)
+            text(col, m + (if (Mac.isRandom(m)) "  · aleatoria" else ""), 11f, false, grey)
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+            if (ok) {
+                val t = TextView(this)
+                t.text = "✓ con permiso"
+                t.setTextColor(green)
+                t.textSize = 12f
+                row.addView(t)
+            } else {
+                val b = small("Dar permiso", orange) { editDevice(m, nm, Dev("", 0, 0), true) }
+                b.layoutParams = LinearLayout.LayoutParams(dp(110), dp(40))
+                row.addView(b)
+            }
+            histBox.addView(row)
         }
     }
 
@@ -669,10 +848,15 @@ class MainActivity : Activity() {
             val t = text(devBox, "Lista vacía: si aplicas el filtro, nadie tendrá internet.", 13f, true, red)
             t.setPadding(0, dp(8), 0, dp(4))
         }
-        for ((mac, d) in devs) {
+        for ((mac, d) in devs.entries.sortedByDescending { (usage[it.key]?.first ?: 0L) + (usage[it.key]?.second ?: 0L) }.map { Pair(it.key, it.value) }) {
             val box = LinearLayout(this)
             box.orientation = LinearLayout.VERTICAL
-            box.setPadding(0, dp(10), 0, dp(6))
+            box.setPadding(dp(14), dp(12), dp(14), dp(10))
+            val cbg = GradientDrawable()
+            cbg.setColor(Color.parseColor("#F7FAF7"))
+            cbg.cornerRadius = dp(14).toFloat()
+            cbg.setStroke(dp(1), Color.parseColor("#C5D0C5"))
+            box.background = cbg
             val top = LinearLayout(this)
             top.orientation = LinearLayout.HORIZONTAL
             top.gravity = Gravity.CENTER_VERTICAL
@@ -742,8 +926,11 @@ class MainActivity : Activity() {
             row3.orientation = LinearLayout.HORIZONTAL
             row3.addView(small("Expulsar ahora", red) { kickDevice(mac, if (d.name.isEmpty()) mac else d.name) })
             box.addView(row3)
-            devBox.addView(box)
+            val blp = LinearLayout.LayoutParams(-1, -2)
+            blp.topMargin = dp(12)
+            devBox.addView(box, blp)
         }
+        renderHistory()
 
         connBox.removeAllViews()
         if (neigh.isEmpty()) {
@@ -997,6 +1184,7 @@ class MainActivity : Activity() {
         c1.addView(btn("Pegar lista de dominios", false) { pasteDomains(0) })
         c1.addView(btn("Añadir lista: redes sociales", false) { addPreset(presetSocial) })
         c1.addView(btn("Añadir lista: anuncios y rastreo", false) { addPreset(presetAds) })
+        c1.addView(btn("Añadir lista EXTENSA de anuncios y rastreadores", true) { addBigAds() })
         c1.addView(btn("Vaciar lista", false) { st.saveDomains(emptyList()); markDirty(); renderDomains() })
         text(c1, "Para bloquear dominios solo a un aparato, usa el botón \"Dominios\" de ese aparato en la pestaña Dispositivos.", 11f, false, grey)
 
@@ -1103,10 +1291,38 @@ class MainActivity : Activity() {
         return if (domRe.matches(t) && t.length <= 100) t else null
     }
 
-    private fun renderDomains() {
-        renderDomList(domBox, st.domains(), "Sin dominios bloqueados.") { d ->
-            val x = st.domains(); x.remove(d); st.saveDomains(x)
+    private fun addBigAds() {
+        thread {
+            val l = try {
+                assets.open("ads-domains.txt").bufferedReader().readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+            } catch (e: Exception) { emptyList() }
+            runOnUiThread {
+                val n = addDomains(l, 0)
+                toast(n.toString() + " dominios añadidos. Toca \"Aplicar cambios\".")
+                renderDomains()
+            }
         }
+    }
+
+    private fun renderBlocked() {
+        domBox.removeAllViews()
+        val ds = st.domains()
+        val bt = btn((if (domOpen) "Ocultar lista" else "Ver lista") + " (" + ds.size + " dominios)", false) { domOpen = !domOpen; renderBlocked() }
+        domBox.addView(bt)
+        if (!domOpen) return
+        if (ds.isEmpty()) { text(domBox, "Sin dominios bloqueados.", 13f, false, grey).setPadding(0, dp(8), 0, dp(4)); return }
+        val sorted = java.util.TreeSet<String>(ds)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        domBox.addView(box)
+        renderDomList(box, sorted, "Sin dominios bloqueados.") { d ->
+            val x = st.domains(); x.remove(d); st.saveDomains(x)
+            markDirty(); renderBlocked()
+        }
+    }
+
+    private fun renderDomains() {
+        renderBlocked()
         renderDomList(allowBox, st.allowDomains(), "Ningún dominio permitido.") { d ->
             val x = st.allowDomains(); x.remove(d); st.saveAllowDomains(x)
         }
@@ -1156,7 +1372,7 @@ class MainActivity : Activity() {
         var n = 0
         for (x in list) {
             val c = (if (kind == 2) cleanTarget(x) else cleanDomain(x)) ?: continue
-            if (s.size >= 300) break
+            if (s.size >= 3000) break
             if (s.add(c)) n++
         }
         if (n > 0) {

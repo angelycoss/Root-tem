@@ -6,7 +6,7 @@ pkill -f 'hotspot-[f]ilter'
 pkill -f 'roottem.Daemo[n]'
 rm -f /data/adb/roottem/daemon.beat
 rm -f /data/adb/service.d/hotspot-filter.sh
-for c in HSDNS HSVPN HSBLK HSRATE HSSLOW HSACC HSDOM HSVPNA; do
+for c in HSDNS HSDNSQ HSVPN HSBLK HSRATE HSSLOW HSACC HSDOM HSVPNA; do
   while iptables -D FORWARD -j $c 2>/dev/null; do :; done
 done
 while iptables -D INPUT -j HSDNS 2>/dev/null; do :; done
@@ -17,7 +17,7 @@ for T in iptables ip6tables; do
   while $T -D FORWARD -i "$IF" -j HSFILTER 2>/dev/null; do :; done
   $T -F HSFILTER 2>/dev/null; $T -X HSFILTER 2>/dev/null
 done
-for c in HSDNS HSVPN HSBLK HSRATE HSSLOW HSACC HSDOM HSVPNA HSIN; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
+for c in HSDNS HSDNSQ HSVPN HSBLK HSRATE HSSLOW HSACC HSDOM HSVPNA HSIN; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
 iptables -t nat -F HSDNSNAT 2>/dev/null; iptables -t nat -X HSDNSNAT 2>/dev/null
 ip rule show | grep -q "^5000:" && ip rule del pref 5000 2>/dev/null
 ip rule show | grep -q "^4999:" && ip rule del pref 4999 2>/dev/null

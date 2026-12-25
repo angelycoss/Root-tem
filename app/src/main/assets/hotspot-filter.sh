@@ -54,6 +54,55 @@ add_usage() {
   echo "$M $((cu+U)) $((cw+W))" >> "$D/usage.tmp"
   mv -f "$D/usage.tmp" "$D/usage.db"
 }
+record_seen() {
+  while read m a; do
+    [ -n "$m" ] && { grep -q "^$m\$" "$D/seen.db" 2>/dev/null || echo "$m" >> "$D/seen.db"; }
+  done < "$D/ipmap"
+}
+net_sample() {
+  NS=$(date +%s)
+  WR=0; WT=0; MR=0; MT=0
+  while read l; do
+    case "$l" in *:*) ;; *) continue;; esac
+    n=${l%%:*}; n=${n##* }
+    set -- ${l#*:}
+    case "$n" in
+      wlan0) WR=$1; WT=$9;;
+      ccmni*|rmnet_data*|rmnet[0-9]*|seth_*) MR=$((MR+$1)); MT=$((MT+$9));;
+    esac
+  done < /proc/net/dev
+  LT=0
+  [ -f "$D/netlast" ] && read LT LWR LWT LMR LMT < "$D/netlast"
+  echo "$NS $WR $WT $MR $MT" > "$D/netlast"
+  [ "${LT:-0}" -gt 0 ] || return 0
+  dwr=$((WR-LWR)); [ $dwr -lt 0 ] && dwr=$WR
+  dwt=$((WT-LWT)); [ $dwt -lt 0 ] && dwt=$WT
+  dmr=$((MR-LMR)); [ $dmr -lt 0 ] && dmr=$MR
+  dmt=$((MT-LMT)); [ $dmt -lt 0 ] && dmt=$MT
+  dt=$((NS-LT))
+  [ $dt -ge 1 ] || return 0
+  dd=$((dwr+dmr)); du=$((dwt+dmt))
+  act=0; ad=0; au=0; md=0; mu=0
+  if [ $dt -le 120 ]; then
+    sd=$((dd/dt)); su=$((du/dt))
+    if [ $((sd+su)) -gt 2048 ]; then act=$dt; ad=$dd; au=$du; fi
+    md=$sd; mu=$su
+  fi
+  DAY=$(date +%Y%m%d)
+  : > "$D/netday.new"; FOUND=0
+  while read dy a b c e f g h i j; do
+    [ -z "$dy" ] && continue
+    if [ "$dy" = "$DAY" ]; then
+      FOUND=1
+      a=$((a+dwr)); b=$((b+dwt)); c=$((c+dmr)); e=$((e+dmt)); f=$((f+act)); g=$((g+ad)); h=$((h+au))
+      [ $md -gt $i ] && i=$md
+      [ $mu -gt $j ] && j=$mu
+    fi
+    echo "$dy $a $b $c $e $f $g $h $i $j" >> "$D/netday.new"
+  done < "$D/netday.db"
+  [ $FOUND = 0 ] && echo "$DAY $dwr $dwt $dmr $dmt $act $ad $au $md $mu" >> "$D/netday.new"
+  tail -n 100 "$D/netday.new" > "$D/netday.db"
+}
 resolve_ips() {
   : > "$D/ipmap.new"
   ip neigh show dev "$IF" 2>/dev/null | while read -r line; do
@@ -224,20 +273,16 @@ build_blk() {
     [ -n "$ip" ] && iptables -A HSBLK -o "$IF" -d "$ip" -j DROP
   done < "$D/blocked"
 }
-dns_rule() { # $1 = dominio, resto = condiciones extra (por MAC)
+dns_rule() { # $1 = dominio, resto = condiciones extra (por MAC); escribe una linea para iptables-restore
   d="$1"; shift
   h=$(hexdom "$d")
-  for p in udp tcp; do
-    for dp in $DPORTS; do iptables -A HSDNS -i "$IF" -p $p --dport $dp "$@" -m string --algo bm $ICASE --hex-string "$h" -j DROP; done
-  done
+  echo "-A HSDNSQ $* -m string --algo bm $ICASE --hex-string $h -j DROP" >> "$DNSR"
 }
 build_dns() {
-  iptables -F HSDNS
   DPORTS=53
   [ "$TRAFFIC_LOG" = "1" ] && DPORTS="53 $TRAF_PORT"
-  if [ "$BLOCK_DOT" = "1" ]; then
-    for p in tcp udp; do iptables -A HSDNS -i "$IF" -p $p --dport 853 -j DROP; done
-  fi
+  DNSR="$D/dns.rules"
+  : > "$DNSR"
   if [ "$STR_OK" = "1" ]; then
     if [ "$DNS_BLOCK" = "1" ]; then
       while read d; do
@@ -251,6 +296,18 @@ build_dns() {
       dns_rule "$d" -m mac --mac-source "$m"
     done < "$D/devdom.conf"
   fi
+  { printf '*filter\n:HSDNSQ - [0:0]\n'; cat "$DNSR"; echo COMMIT; } > "$DNSR.r"
+  if ! iptables-restore -w --noflush < "$DNSR.r" 2>>"$LOG"; then
+    iptables -F HSDNSQ
+    while read l; do case "$l" in -A*) iptables $l 2>>"$LOG";; esac; done < "$DNSR"
+  fi
+  iptables -F HSDNS
+  if [ "$BLOCK_DOT" = "1" ]; then
+    for p in tcp udp; do iptables -A HSDNS -i "$IF" -p $p --dport 853 -j DROP; done
+  fi
+  for p in udp tcp; do
+    for dp in $DPORTS; do iptables -A HSDNS -i "$IF" -p $p --dport $dp -j HSDNSQ; done
+  done
 }
 daemon_alive() {
   [ -f "$D/daemon.beat" ] || return 1
@@ -421,9 +478,9 @@ agh_start() {
 
 cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
-  for c in $CH HSIN; do iptables -N $c 2>/dev/null; done
+  for c in $CH HSIN HSDNSQ; do iptables -N $c 2>/dev/null; done
   iptables -t nat -N HSDNSNAT 2>/dev/null
-  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips bypass.conf bypass.ips slow.conf slowd.conf slow.ips kick.db names.db; do touch "$D/$f"; done
+  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips bypass.conf bypass.ips slow.conf slowd.conf slow.ips kick.db names.db seen.db netday.db; do touch "$D/$f"; done
   S_ALLOW=$(sig "$D/allow.conf" "$D/bypass.conf" "$D/slowd.conf")
   if [ "$S_ALLOW" != "$P_ALLOW" ] || [ $((CNT % 30)) -eq 0 ]; then
     resolve_all >/dev/null 2>&1 &
@@ -433,6 +490,7 @@ cycle() {
   CNT=$((CNT+1))
   read_acc
   resolve_ips
+  record_seen
   policy_check
   S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips" "$D/bypass.ips" "$D/slow.conf" "$D/slow.ips")
   S_IN=$(sig "$D/kick.db" "$D/devices.conf" "$D/settings.conf")
@@ -457,6 +515,7 @@ cycle() {
   vpn_routes
   if [ "$VPN_ON" = "1" ] && [ "$S_BYP" != "$P_BYP" ]; then build_bypass 2>>"$LOG"; build_vpn_chain 2>>"$LOG"; P_BYP="$S_BYP"; fi
   [ $((CNT % 2)) -eq 0 ] && strict_kick
+  net_sample 2>>"$LOG"
   agh_start
 }
 

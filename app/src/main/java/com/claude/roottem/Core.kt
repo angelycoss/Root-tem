@@ -101,6 +101,22 @@ class Store(ctx: Context) {
 
     fun saveSlow(m: Map<String, Int>) = put("slow", m.entries.joinToString("\n") { it.key + "|" + it.value })
 
+    /** Historial de aparatos vistos en la red (sin fechas): "mac|nombre" por línea. */
+    fun hist(): LinkedHashMap<String, String> {
+        val r = LinkedHashMap<String, String>()
+        for (l in s("hist", "").split("\n")) {
+            val i = l.indexOf('|')
+            if (i > 0) r[l.substring(0, i)] = l.substring(i + 1)
+        }
+        return r
+    }
+
+    fun saveHist(m: Map<String, String>) = put("hist", m.entries.joinToString("\n") { it.key + "|" + it.value.replace("\n", " ").replace("|", "/") })
+
+    var consDays: Int
+        get() = p.getInt("consDays", 7)
+        set(v) = p.edit().putInt("consDays", v).apply()
+
     fun saveBypass(d: Collection<String>) = put("bypass", d.joinToString("\n"))
 
     // Dominios
