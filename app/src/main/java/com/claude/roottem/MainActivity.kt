@@ -43,6 +43,7 @@ class MainActivity : Activity() {
     private var diagNow = ""
     private var errLog = ArrayList<String>()
     private var errOpen = false
+    private var portalActive = false
     private lateinit var devBox: LinearLayout
     private lateinit var connBox: LinearLayout
     private lateinit var domBox: LinearLayout
@@ -181,11 +182,48 @@ class MainActivity : Activity() {
     private var uiReady = false
     private lateinit var modeTag: TextView
     private lateinit var hostBox: LinearLayout
+    private var qrShown = false
+    private var pendingPair: android.net.Uri? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Remote.init(this)
+        pendingPair = intent?.data
         if (AppLock.enabled(this)) showLock(true) { launchMain() } else launchMain()
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.data != null) {
+            pendingPair = intent.data
+            if (uiReady && lockView == null) handlePair()
+        }
+    }
+
+    private fun handlePair() {
+        val u = pendingPair ?: return
+        pendingPair = null
+        if (u.scheme != "roottem" || u.host != "pair") return
+        val code = (u.getQueryParameter("c") ?: "").uppercase().replace("-", "")
+        val ips = (u.getQueryParameter("i") ?: "").split(",").map { it.trim() }.filter { Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$").matches(it) }
+        if (code.length < 8 || ips.isEmpty()) { toast("El QR no es válido."); return }
+        if (HostCfg.enabled(this)) { toast("Este teléfono es host: apaga el modo host para administrar otro."); return }
+        if (Remote.admin) { toast("Ya administras un host. Cierra esa sesión primero (Ajustes)."); return }
+        AlertDialog.Builder(this).setTitle("Conectar como administrador")
+            .setMessage("Vas a administrar el teléfono en " + ips.joinToString(", ") + ". Quien tiene ese QR controla su red y puede ejecutar órdenes como root allí. ¿Continuar?")
+            .setPositiveButton("Conectar") { _, _ ->
+                toast("Conectando...")
+                thread {
+                    var last = "sin respuesta"
+                    for (ip in ips) {
+                        val r = Remote.connect(ip, code, Build.MODEL)
+                        if (r.first) { runOnUiThread { recreate() }; return@thread }
+                        last = r.second
+                    }
+                    runOnUiThread { toast("No se pudo conectar: " + last) }
+                }
+            }.setNegativeButton("Cancelar", null).show()
     }
 
     private var lockView: View? = null
@@ -221,6 +259,7 @@ class MainActivity : Activity() {
             if (v != null && !first) (v.parent as? android.view.ViewGroup)?.removeView(v)
             lockView = null
             onOk()
+            if (!first && pendingPair != null) handlePair()
         }
         fun tryPw() {
             val w = AppLock.wait(this)
@@ -297,6 +336,17 @@ class MainActivity : Activity() {
             l.add(0, rb)
             st.saveProfiles(l)
             st.profInit = true
+            st.dirty = true
+        }
+        if (!st.neoInit) {
+            val l = st.profiles()
+            if (l.none { it.name.equals("Neo Monsters", true) }) {
+                val np = Prof("Neo Monsters", true, 0)
+                for (d in Presets.neoMonsters) np.doms[d] = 0
+                l.add(np)
+                st.saveProfiles(l)
+            }
+            st.neoInit = true
             st.dirty = true
         }
         val outer = LinearLayout(this)
@@ -383,6 +433,7 @@ class MainActivity : Activity() {
         updateModeTag()
         if (!Remote.admin && HostCfg.enabled(this)) HostCfg.start(this)
         uiReady = true
+        if (pendingPair != null && lockView == null) handlePair()
         h.removeCallbacks(ticker)
         h.removeCallbacks(meterTick)
         h.postDelayed(ticker, 6000)
@@ -680,6 +731,7 @@ class MainActivity : Activity() {
             val t = text(errBox, "● Ahora: " + d[2], 13f, true, levelColor(d[1]))
             t.setPadding(0, dp(8), 0, dp(4))
         } else text(errBox, "Aún no hay datos del diagnóstico (el servicio los genera cada 10 segundos; pulsa Aplicar cambios si nunca lo has hecho con esta versión).", 12f, false, grey).setPadding(0, dp(8), 0, 0)
+        if (portalActive) text(errBox, "● Portal cautivo ACTIVO: los aparatos conectados ven «No tienes internet en este momento».", 12f, true, levelColor("N")).setPadding(0, dp(4), 0, dp(4))
         val items = ArrayList<List<String>>()
         for (l in errLog.reversed()) {
             val p = l.split("|", limit = 3)
@@ -908,6 +960,7 @@ class MainActivity : Activity() {
             val seenL = ArrayList<String>()
             val nd = ArrayList<LongArray>()
             var dnow = ""
+            var pact = false
             val elog = ArrayList<String>()
             var sec = ""
             for (l in r.out.lines()) {
@@ -934,6 +987,7 @@ class MainActivity : Activity() {
                     }
                     "##SEEN" -> { Mac.norm(t)?.let { seenL.add(it) } }
                     "##DIAG" -> dnow = t
+                    "##PORTAL" -> pact = t == "1"
                     "##ERRLOG" -> elog.add(t)
                     "##NETDAY" -> {
                         val p = t.split(" ")
@@ -957,6 +1011,7 @@ class MainActivity : Activity() {
                 seenMacs = seenL
                 netday = nd
                 diagNow = dnow
+                portalActive = pact
                 errLog = elog
                 renderErrors()
                 updateHistory()
@@ -2138,6 +2193,20 @@ class MainActivity : Activity() {
 
     private fun recreateSettings() { recreate() }
 
+    private fun buildPortalCard() {
+        val c = card()
+        text(c, "Portal cautivo sin internet", 16f, true)
+        text(c, "Si el A12 se queda sin internet durante 1 minuto, los aparatos conectados reciben el aviso «Inicia sesión en la red» y, al abrirlo, ven «No tienes internet en este momento». Se quita solo cuando vuelve el internet.", 12f, false, grey)
+        sw(c, "Activar el portal cautivo", st.portalOn) { st.portalOn = it }
+        c.addView(btn("Probar el portal durante 60 segundos", false) {
+            thread {
+                val r = Root.run("echo \$(( \$(date +%s) + 60 )) > /data/adb/roottem/portal.test", 10)
+                runOnUiThread { toast(if (r.code == 0) "Prueba iniciada: en unos 10 segundos los aparatos verán el aviso. Dura 60 segundos." else "No se pudo iniciar la prueba (¿hay root?).") }
+            }
+        })
+        text(c, "Qué esperar: el aviso depende de cada teléfono (Android muestra una notificación de «iniciar sesión»). Los aparatos que ya tienen páginas abiertas pueden tardar en notarlo, y al volver el internet Android puede tardar un poco en quitar el aviso. Pulsa «Aplicar cambios» para instalar el servicio actualizado.", 11f, false, grey)
+    }
+
     private fun vcmp(a: String, b: String): Int {
         val x = a.split(".").map { it.toIntOrNull() ?: 0 }
         val y = b.split(".").map { it.toIntOrNull() ?: 0 }
@@ -2256,6 +2325,35 @@ class MainActivity : Activity() {
             renderHost()
             updateModeTag()
         })
+        hostBox.addView(btn(if (qrShown) "Ocultar código QR" else "Mostrar código QR para conectar otro teléfono", false) { qrShown = !qrShown; renderHost() })
+        if (qrShown) {
+            val ipl = HostCfg.ips().map { it.trim().split(" ")[0] }.filter { it.matches(Regex("^[0-9.]+$")) }.take(3)
+            if (ipl.isEmpty()) text(hostBox, "No hay red para generar el QR.", 12f, false, g)
+            else {
+                val payload = "roottem://pair?c=" + HostCfg.secret(this) + "&i=" + ipl.joinToString(",")
+                val img = android.widget.ImageView(this)
+                try {
+                    val q = QrCode.encode(payload)
+                    val sc = 10; val quiet = 4
+                    val n = (q.size + quiet * 2) * sc
+                    val px = IntArray(n * n) { Color.WHITE }
+                    for (y in 0 until q.size) for (x in 0 until q.size) if (q.get(x, y)) {
+                        for (dy in 0 until sc) for (dx in 0 until sc) px[((y + quiet) * sc + dy) * n + (x + quiet) * sc + dx] = Color.BLACK
+                    }
+                    val bmp = android.graphics.Bitmap.createBitmap(px, n, n, android.graphics.Bitmap.Config.ARGB_8888)
+                    val bd = android.graphics.drawable.BitmapDrawable(resources, bmp)
+                    bd.isFilterBitmap = false
+                    img.setImageDrawable(bd)
+                    val lp = LinearLayout.LayoutParams(dp(280), dp(280))
+                    lp.topMargin = dp(8)
+                    lp.gravity = Gravity.CENTER_HORIZONTAL
+                    hostBox.addView(img, lp)
+                    text(hostBox, "En el otro teléfono, con Root-tem instalada, abre la cámara y apunta a este QR; toca el enlace que aparece y confirma. Se conecta solo como administrador. El QR contiene el código: no lo muestres a nadie más.", 11f, false, g)
+                } catch (e: Exception) {
+                    text(hostBox, "No se pudo generar el QR.", 12f, false, red)
+                }
+            }
+        }
         text(hostBox, "No compartas el código: quien lo tenga y esté en la misma red puede cambiar la configuración y ejecutar órdenes como root en este teléfono.", 11f, false, g).setPadding(0, dp(6), 0, 0)
     }
 
@@ -2263,6 +2361,7 @@ class MainActivity : Activity() {
         buildRemoteCard()
         buildUpdateCard()
         buildLockCard()
+        buildPortalCard()
         val c1 = card()
         text(c1, "Límite de velocidad global", 16f, true)
         text(c1, "Se aplica a cada aparato que no tenga su propio límite, en subida y en bajada.", 12f, false, grey)
@@ -2332,10 +2431,12 @@ class MainActivity : Activity() {
         c0.addView(btn("Añadir perfil de red social o juego", false) {
             val names = ArrayList<String>()
             names.add("Roblox (1 MB/s por dominio)")
+            names.add("Neo Monsters")
             names.addAll(Presets.social.keys)
             AlertDialog.Builder(this).setTitle("Añadir perfil").setItems(names.toTypedArray()) { _, i ->
                 if (i == 0) addPreset2("Roblox", Presets.roblox, 1000)
-                else { val k = Presets.social.keys.toList()[i - 1]; addPreset2(k, Presets.social[k]!!, 0) }
+                else if (i == 1) addPreset2("Neo Monsters", Presets.neoMonsters, 0)
+                else { val k = Presets.social.keys.toList()[i - 2]; addPreset2(k, Presets.social[k]!!, 0) }
             }.setNegativeButton("Cancelar", null).show()
         })
         profBox = LinearLayout(this)
@@ -2435,6 +2536,8 @@ class MainActivity : Activity() {
             profBox.addView(c, lp)
             text(c, p.name, 17f, true, if (p.enabled) green else red)
             sw(c, "Tráfico activado", p.enabled) { v -> mutProf(k) { it.enabled = v } }
+            sw(c, "Dar acceso a quienes no tienen internet", p.open) { v -> mutProf(k) { it.open = v } }
+            if (p.open) text(c, "Los aparatos sin permiso (no registrados, cortados por plan, horario o apagados) pueden abrir estos dominios" + (if (st.allowRate > 0) ", a un máximo de " + st.allowRate + " KB/s (velocidad global de dominios permitidos)" else "") + ". Hay que pulsar \"Aplicar cambios\".", 11f, false, grey)
             text(c, "Velocidad de todo el perfil: " + (if (p.rateKb > 0) Fmt.rate(p.rateKb) else "sin límite") + "  ·  " + p.doms.size + " dominios", 13f)
             val r1 = LinearLayout(this)
             r1.orientation = LinearLayout.HORIZONTAL

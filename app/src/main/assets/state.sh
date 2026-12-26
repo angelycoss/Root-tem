@@ -16,4 +16,6 @@ echo "##DIAG"
 cat "$D/diag.now" 2>/dev/null
 echo "##ERRLOG"
 tail -n 80 "$D/errors.log" 2>/dev/null
+echo "##PORTAL"
+[ -f "$D/portal.on" ] && echo 1 || echo 0
 echo "##END"

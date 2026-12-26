@@ -4,6 +4,12 @@ IF=swlan0; VIF=tun0; VPN_TABLE=200
 [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 pkill -f 'hotspot-[f]ilter'
 pkill -f 'roottem.Daemo[n]'
+pkill -f 'roottem.Porta[l]'
+while iptables -t nat -D PREROUTING -j HSPORTAL 2>/dev/null; do :; done
+iptables -t nat -F HSPORTAL 2>/dev/null; iptables -t nat -X HSPORTAL 2>/dev/null
+while iptables -D FORWARD -j HSPORTF 2>/dev/null; do :; done
+iptables -F HSPORTF 2>/dev/null; iptables -X HSPORTF 2>/dev/null
+rm -f /data/adb/roottem/portal.on /data/adb/roottem/portal.test
 rm -f /data/adb/roottem/daemon.beat
 rm -f /data/adb/service.d/hotspot-filter.sh
 for c in HSDNS HSDNSQ HSVPN HSBLK HSRATE HSSLOW HSACC HSDOM HSVPNA; do

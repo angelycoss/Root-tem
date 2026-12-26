@@ -20,10 +20,16 @@ class Dev(var name: String, var rateKb: Int, var quotaMb: Int) {
 
 /** Perfil de dominios (una red social, un juego...). Velocidad 0 = sin límite / usa la del perfil. */
 class Prof(var name: String, var enabled: Boolean, var rateKb: Int) {
+    var open: Boolean = false
     val doms = LinkedHashMap<String, Int>()
 }
 
 object Presets {
+    val neoMonsters = listOf(
+        "prd.neomonstersserver.com", "neomonstersserver.com", "api.onesignal.com",
+        "ldtkkf-launches.appsflyersdk.com", "ldtkkf-inapps.appsflyersdk.com", "firebaselogging.googleapis.com"
+    )
+
     val roblox = listOf(
         "roblox.com", "www.roblox.com", "rbxcdn.com", "ecsv2.roblox.com", "locale.roblox.com", "apis.roblox.com",
         "realtime-signalr.roblox.com", "ephemeralcounters.api.roblox.com", "users.roblox.com", "friends.roblox.com",
@@ -166,6 +172,14 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
         get() = p.getInt("consDays", 7)
         set(v) = p.edit().putInt("consDays", v).apply()
 
+    var neoInit: Boolean
+        get() = b("neoInit", false)
+        set(v) = putB("neoInit", v)
+
+    var portalOn: Boolean
+        get() = b("portalOn", true)
+        set(v) = putB("portalOn", v)
+
     var profInit: Boolean
         get() = b("profInit", false)
         set(v) = putB("profInit", v)
@@ -177,6 +191,7 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val p = Prof(o.optString("n"), o.optBoolean("e", true), o.optInt("r", 0))
+                p.open = o.optBoolean("o", false)
                 val ds = o.optJSONArray("d")
                 if (ds != null) for (j in 0 until ds.length()) {
                     val x = ds.getJSONObject(j)
@@ -193,7 +208,7 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
         val arr = org.json.JSONArray()
         for (p in l) {
             val o = org.json.JSONObject()
-            o.put("n", p.name); o.put("e", p.enabled); o.put("r", p.rateKb)
+            o.put("n", p.name); o.put("e", p.enabled); o.put("r", p.rateKb); o.put("o", p.open)
             val ds = org.json.JSONArray()
             for ((h, r) in p.doms) { val x = org.json.JSONObject(); x.put("h", h); x.put("r", r); ds.put(x) }
             o.put("d", ds)
@@ -389,6 +404,7 @@ object ConfGen {
                 "TRAF_PORT=5354\n" +
                 "TRAF_UP='" + st.trafUp + "'\n" +
                 "ALLOW_RATE=" + st.allowRate + "\n" +
+                "PORTAL=" + (if (st.portalOn) 1 else 0) + "\n" +
                 "STRICT=" + (if (st.strict) 1 else 0) + "\n" +
                 "SCHED_ON=" + (if (st.schedOn) 1 else 0) + "\n" +
                 "SCHED_START=" + st.schedStart + "\n" +
@@ -426,7 +442,9 @@ object ConfGen {
         for ((d, r) in st.slowList()) slowAdd(d, r, "g" + (gi++))
         File(dir, "slow.conf").writeText(slowSb.toString())
         File(dir, "slowd.conf").writeText(slowSeen.joinToString("") { it + "\n" })
-        File(dir, "allow.conf").writeText(st.allowDomains().joinToString("") { it + "\n" })
+        val allowAll = LinkedHashSet<String>(st.allowDomains())
+        for (pf in profs) if (pf.enabled && pf.open) allowAll.addAll(pf.doms.keys)
+        File(dir, "allow.conf").writeText(allowAll.joinToString("") { it + "\n" })
         File(dir, "allowrate.conf").writeText(st.allowRates().entries.joinToString("") { it.key + " " + it.value + "\n" })
         File(dir, "domains.conf").writeText((st.domains() + offDomains).joinToString("") { it + "\n" })
         Root.asset(ctx, "hotspot-filter.sh")

@@ -11,7 +11,7 @@ load() {
   IF=swlan0; USE_RATE=1; RATE=300; VPN_ON=0; VIF=tun0; VPN_KILL=1; VPN_TABLE=200
   DNS_BLOCK=1; BLOCK_DOT=0; REDIR_DNS=0; REDIR_PORT=5353; AGH_AUTO=0; AGH_DIR=""
   SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127; STRICT=0
-  TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1; ALLOW_RATE=0
+  TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1; ALLOW_RATE=0; PORTAL=1
   [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 }
 sig() { cat "$@" 2>/dev/null | md5sum | cut -d' ' -f1; }
@@ -146,7 +146,7 @@ resolve_list() {
   rm -f "$O.m" "$O.t" "$O.new"
 }
 resolve_all() {
-  resolve_list allow.conf allow.ips 80
+  resolve_list allow.conf allow.ips 300
   resolve_list bypass.conf bypass.ips 150
   resolve_list slowd.conf slow.ips 500
 }
@@ -595,15 +595,77 @@ diag_eval() {
     return
   fi
 }
+# ---- portal cautivo: aviso "No tienes internet" cuando el A12 se queda sin internet ----
+portal_ip() { ip -4 addr show "$IF" 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2; }
+portal_start() {
+  PIP=$(portal_ip)
+  [ -n "$PIP" ] || return 1
+  if ! pgrep -f 'roottem.Porta[l]' >/dev/null 2>&1; then
+    PAPK=$(pm path com.claude.roottem 2>/dev/null | head -1 | cut -d: -f2)
+    [ -f "$PAPK" ] || return 1
+    (CLASSPATH="$PAPK" nohup app_process /system/bin com.claude.roottem.Portal "$PIP" 8099 8053 >>"$D/portal.out" 2>&1 &)
+    sleep 1
+  fi
+  iptables -t nat -N HSPORTAL 2>/dev/null; iptables -t nat -F HSPORTAL
+  iptables -t nat -A HSPORTAL -i "$IF" -p udp --dport 53 -j REDIRECT --to-ports 8053
+  iptables -t nat -A HSPORTAL -i "$IF" -p tcp --dport 80 -j REDIRECT --to-ports 8099
+  while iptables -t nat -D PREROUTING -j HSPORTAL 2>/dev/null; do :; done
+  iptables -t nat -I PREROUTING 1 -j HSPORTAL
+  iptables -N HSPORTF 2>/dev/null; iptables -F HSPORTF
+  iptables -A HSPORTF -i "$IF" -p tcp --dport 443 -j REJECT --reject-with tcp-reset
+  iptables -A HSPORTF -i "$IF" -p tcp --dport 853 -j REJECT --reject-with tcp-reset
+  iptables -A HSPORTF -i "$IF" -p tcp --dport 53 -j REJECT --reject-with tcp-reset
+  iptables -A HSPORTF -i "$IF" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+  while iptables -D FORWARD -j HSPORTF 2>/dev/null; do :; done
+  iptables -I FORWARD 1 -j HSPORTF
+  [ -f "$D/portal.on" ] || date +%s > "$D/portal.on"
+  return 0
+}
+portal_stop() {
+  while iptables -t nat -D PREROUTING -j HSPORTAL 2>/dev/null; do :; done
+  iptables -t nat -F HSPORTAL 2>/dev/null; iptables -t nat -X HSPORTAL 2>/dev/null
+  while iptables -D FORWARD -j HSPORTF 2>/dev/null; do :; done
+  iptables -F HSPORTF 2>/dev/null; iptables -X HSPORTF 2>/dev/null
+  pkill -f 'roottem.Porta[l]' 2>/dev/null
+  rm -f "$D/portal.on"
+}
+
 diag_loop() {
   [ "$NOW" = "now" ] || sleep 25
-  PC=OK; CC=0; LASTLOG=OK; BADSINCE=0; UNKS=""; DROPP=0; UQ=0
+  PC=OK; CC=0; LASTLOG=OK; BADSINCE=0; UNKS=""; DROPP=0; UQ=0; NETBAD0=0; PACT=0; GOODC=0
+  portal_stop
   BLKP=$(cat "$D/blocked" 2>/dev/null)
   while true; do
     load
     diag_eval
     NT=$(date +%s)
     echo "$NT|$DLVL|$DTXT" > "$D/diag.now"
+    # portal cautivo
+    BADNET=0
+    case "$DCODE" in NO_LINK|NO_GW|NO_INET|NO_VPN|VPN_DEAD|NO_DNS) BADNET=1;; esac
+    if [ "$BADNET" = "1" ]; then [ "$NETBAD0" -eq 0 ] && NETBAD0=$NT; else NETBAD0=0; fi
+    PTEST=0
+    if [ -f "$D/portal.test" ]; then
+      read PU < "$D/portal.test"
+      case "$PU" in ''|*[!0-9]*) PU=0;; esac
+      if [ "$NT" -lt "$PU" ]; then PTEST=1; else rm -f "$D/portal.test"; fi
+    fi
+    PWANT=0
+    [ "$PTEST" = "1" ] && PWANT=1
+    if [ "$PORTAL" = "1" ] && [ "$BADNET" = "1" ] && [ "$NETBAD0" -gt 0 ] && [ $((NT-NETBAD0)) -ge 60 ]; then PWANT=1; fi
+    if [ "$PWANT" = "1" ]; then
+      GOODC=0
+      if portal_start; then
+        if [ "$PACT" = "0" ]; then
+          PACT=1
+          if [ "$PTEST" = "1" ]; then dlog N "Portal cautivo activado (prueba de 60 segundos): los aparatos conectados veran el aviso \"No tienes internet en este momento\"."
+          else dlog N "Portal cautivo activado: el A12 lleva mas de 1 minuto sin internet y los aparatos conectados veran el aviso \"No tienes internet en este momento\"."; fi
+        fi
+      fi
+    elif [ "$PACT" = "1" ]; then
+      GOODC=$((GOODC+1))
+      if [ "$GOODC" -ge 2 ]; then portal_stop; PACT=0; dlog V "Portal cautivo desactivado: ya no hace falta."; fi
+    fi
     if [ "$DCODE" = "$PC" ]; then CC=$((CC+1)); else PC="$DCODE"; CC=1; fi
     if [ "$CC" -ge 2 ] && [ "$DCODE" != "$LASTLOG" ]; then
       case "$DCODE" in
