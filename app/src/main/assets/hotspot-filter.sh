@@ -11,9 +11,12 @@ load() {
   IF=swlan0; USE_RATE=1; RATE=300; VPN_ON=0; VIF=tun0; VPN_KILL=1; VPN_TABLE=200
   DNS_BLOCK=1; BLOCK_DOT=0; REDIR_DNS=0; REDIR_PORT=5353; AGH_AUTO=0; AGH_DIR=""
   SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127; STRICT=0
-  TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1; ALLOW_RATE=0; PORTAL=1
+  TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1; ALLOW_RATE=0; PORTAL=1; BLOCK_QUIC=0; SNI_BLOCK=1
   [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 }
+# aritmetica de 64 bits (el shell del telefono usa 32 bits y desborda a los 2 GB)
+ex() { r=$(expr "$@" 2>/dev/null); echo "${r:-0}"; }
+fix64() { case "$1" in -*) ex 4294967296 - "${1#-}";; '') echo 0;; *) echo "$1";; esac; }
 sig() { cat "$@" 2>/dev/null | md5sum | cut -d' ' -f1; }
 ipof() { grep "^$1 " "$D/ipmap" | head -1 | cut -d' ' -f2; }
 
@@ -23,6 +26,14 @@ probe() {
   if iptables -A HSTEST -m string --algo bm --icase --hex-string '|00|' -j DROP 2>/dev/null; then ICASE="--icase"; STR_OK=1
   elif iptables -A HSTEST -m string --algo bm --hex-string '|00|' -j DROP 2>/dev/null; then STR_OK=1; fi
   iptables -F HSTEST; iptables -X HSTEST 2>/dev/null
+  CM_OK=0
+  iptables -t mangle -N HSTESTM 2>/dev/null; iptables -t mangle -F HSTESTM
+  if iptables -t mangle -A HSTESTM -p tcp --dport 443 -m length --length 120:1500 -m string --algo bm --string "x.y" --from 0 --to 1500 -j CONNMARK --set-xmark 0x01000000/0xff000000 2>/dev/null; then
+    iptables -N HSTEST 2>/dev/null; iptables -F HSTEST
+    iptables -A HSTEST -m connmark --mark 0x01000000/0xff000000 -j RETURN 2>/dev/null && CM_OK=1
+    iptables -F HSTEST; iptables -X HSTEST 2>/dev/null
+  fi
+  iptables -t mangle -F HSTESTM; iptables -t mangle -X HSTESTM 2>/dev/null
 }
 
 hexdom() {
@@ -50,8 +61,9 @@ add_usage() {
   M=$1; U=$2; W=$3; cu=0; cw=0
   l=$(grep "^$M " "$D/usage.db" 2>/dev/null | head -1)
   if [ -n "$l" ]; then set -- $l; cu=$2; cw=$3; fi
+  cu=$(fix64 "$cu"); cw=$(fix64 "$cw")
   grep -v "^$M " "$D/usage.db" > "$D/usage.tmp" 2>/dev/null
-  echo "$M $((cu+U)) $((cw+W))" >> "$D/usage.tmp"
+  echo "$M $(ex $cu + $U) $(ex $cw + $W)" >> "$D/usage.tmp"
   mv -f "$D/usage.tmp" "$D/usage.db"
 }
 record_seen() {
@@ -68,35 +80,36 @@ net_sample() {
     set -- ${l#*:}
     case "$n" in
       wlan0) WR=$1; WT=$9;;
-      ccmni*|rmnet_data*|rmnet[0-9]*|seth_*) MR=$((MR+$1)); MT=$((MT+$9));;
+      ccmni*|rmnet_data*|rmnet[0-9]*|seth_*) MR=$(ex $MR + $1); MT=$(ex $MT + $9);;
     esac
   done < /proc/net/dev
   LT=0
   [ -f "$D/netlast" ] && read LT LWR LWT LMR LMT < "$D/netlast"
   echo "$NS $WR $WT $MR $MT" > "$D/netlast"
   [ "${LT:-0}" -gt 0 ] || return 0
-  dwr=$((WR-LWR)); [ $dwr -lt 0 ] && dwr=$WR
-  dwt=$((WT-LWT)); [ $dwt -lt 0 ] && dwt=$WT
-  dmr=$((MR-LMR)); [ $dmr -lt 0 ] && dmr=$MR
-  dmt=$((MT-LMT)); [ $dmt -lt 0 ] && dmt=$MT
+  dwr=$(ex $WR - ${LWR:-0}); case "$dwr" in -*) dwr=$WR;; esac
+  dwt=$(ex $WT - ${LWT:-0}); case "$dwt" in -*) dwt=$WT;; esac
+  dmr=$(ex $MR - ${LMR:-0}); case "$dmr" in -*) dmr=$MR;; esac
+  dmt=$(ex $MT - ${LMT:-0}); case "$dmt" in -*) dmt=$MT;; esac
   dt=$((NS-LT))
   [ $dt -ge 1 ] || return 0
-  dd=$((dwr+dmr)); du=$((dwt+dmt))
+  dd=$(ex $dwr + $dmr); du=$(ex $dwt + $dmt)
   act=0; ad=0; au=0; md=0; mu=0
   if [ $dt -le 120 ]; then
-    sd=$((dd/dt)); su=$((du/dt))
-    if [ $((sd+su)) -gt 2048 ]; then act=$dt; ad=$dd; au=$du; fi
+    sd=$(ex $dd / $dt); su=$(ex $du / $dt)
+    if [ "$(ex $sd + $su)" -gt 2048 ]; then act=$dt; ad=$dd; au=$du; fi
     md=$sd; mu=$su
   fi
   DAY=$(date +%Y%m%d)
   : > "$D/netday.new"; FOUND=0
   while read dy a b c e f g h i j; do
     [ -z "$dy" ] && continue
+    a=$(fix64 "$a"); b=$(fix64 "$b"); c=$(fix64 "$c"); e=$(fix64 "$e"); g=$(fix64 "$g"); h=$(fix64 "$h")
     if [ "$dy" = "$DAY" ]; then
       FOUND=1
-      a=$((a+dwr)); b=$((b+dwt)); c=$((c+dmr)); e=$((e+dmt)); f=$((f+act)); g=$((g+ad)); h=$((h+au))
-      [ $md -gt $i ] && i=$md
-      [ $mu -gt $j ] && j=$mu
+      a=$(ex $a + $dwr); b=$(ex $b + $dwt); c=$(ex $c + $dmr); e=$(ex $e + $dmt); f=$((f+act)); g=$(ex $g + $ad); h=$(ex $h + $au)
+      [ "$md" -gt "${i:-0}" ] && i=$md
+      [ "$mu" -gt "${j:-0}" ] && j=$mu
     fi
     echo "$dy $a $b $c $e $f $g $h $i $j" >> "$D/netday.new"
   done < "$D/netday.db"
@@ -197,7 +210,9 @@ policy_check() {
       l=$(grep "^$M " "$D/usage.db" | head -1)
       if [ -n "$l" ]; then
         set -- $l
-        [ $(( $2 + $3 )) -ge $(( Q * 1048576 )) ] && reason=cuota
+        qa=$(fix64 "$2"); qb=$(fix64 "$3")
+        qt=$(ex $qa + $qb); ql=$(ex $Q \* 1048576)
+        [ "$(ex $qt \>= $ql)" = "1" ] && reason=cuota
       fi
     fi
     [ -n "$reason" ] && echo "$M $reason" >> "$D/blocked.new"
@@ -242,11 +257,66 @@ build_filter() {
     $T -A HSFILTER -j DROP
   done
 }
+sni_groups() {
+  : > "$D/sni.groups"; SGL=""; sn=0
+  while read d r g; do
+    case "$d" in ''|\#*) continue;; esac
+    case "$d" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) continue;; esac
+    [ -z "$g" ] && continue
+    case " $SGL " in *" $g "*) continue;; esac
+    SGL="$SGL $g"; sn=$((sn+1))
+    [ $sn -gt 250 ] && break
+    echo "$sn $g $r" >> "$D/sni.groups"
+  done < "$D/slow.conf"
+}
+build_sni() {
+  iptables -t mangle -N HSSNI 2>/dev/null
+  iptables -t mangle -F HSSNI
+  [ "$CM_OK" = "1" ] || return 0
+  sni_groups
+  while read d r g; do
+    case "$d" in ''|\#*) continue;; esac
+    case "$d" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) continue;; esac
+    gi=$(grep -m1 " $g " "$D/sni.groups" | cut -d' ' -f1)
+    [ -n "$gi" ] || continue
+    mk=$(printf '0x%02x000000' "$gi")
+    for p in 443 80; do
+      iptables -t mangle -A HSSNI -p tcp --dport $p -m length --length 120:1500 -m string --algo bm --string "$d" --from 0 --to 1500 -j CONNMARK --set-xmark $mk/0xff000000
+    done
+  done < "$D/slow.conf"
+  if [ "$SNI_BLOCK" = "1" ] && [ -s "$D/sniblock.conf" ]; then
+    while read d; do
+      case "$d" in ''|\#*) continue;; esac
+      case "$d" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) continue;; esac
+      for p in 443 80; do
+        iptables -t mangle -A HSSNI -p tcp --dport $p -m length --length 120:1500 -m string --algo bm --string "$d" --from 0 --to 1500 -j CONNMARK --set-xmark 0xfe000000/0xff000000
+      done
+    done < "$D/sniblock.conf"
+  fi
+}
 build_slow() {
   iptables -F HSSLOW
+  if [ "$CM_OK" = "1" ]; then
+    iptables -A HSSLOW -p tcp -m connmark --mark 0xfe000000/0xff000000 -j REJECT --reject-with tcp-reset
+    while read gn g r; do
+      [ -n "$gn" ] || continue
+      mk=$(printf '0x%02x000000' "$gn")
+      if [ "$r" = "0" ]; then
+        iptables -A HSSLOW -m connmark --mark $mk/0xff000000 -j DROP
+      else
+        iptables -A HSSLOW -o "$IF" -m connmark --mark $mk/0xff000000 -m hashlimit --hashlimit-name "sd$g" --hashlimit-mode dstip --hashlimit-above "${r}kb/s" --hashlimit-burst "${r}kb" -j DROP
+        iptables -A HSSLOW -i "$IF" -m connmark --mark $mk/0xff000000 -m hashlimit --hashlimit-name "su$g" --hashlimit-mode srcip --hashlimit-above "${r}kb/s" --hashlimit-burst "${r}kb" -j DROP
+        iptables -A HSSLOW -m connmark --mark $mk/0xff000000 -j RETURN
+      fi
+    done < "$D/sni.groups"
+    if [ "$BLOCK_QUIC" = "1" ] && { [ -s "$D/sni.groups" ] || { [ "$SNI_BLOCK" = "1" ] && [ -s "$D/sniblock.conf" ]; }; }; then
+      iptables -A HSSLOW -i "$IF" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+    fi
+  fi
   [ -s "$D/slow.ips" ] || return 0
   while read d a; do
-    set -- $(grep -F "$d " "$D/slow.conf" | head -1)
+    sd=$(echo "$d" | sed 's/\./\\./g')
+    set -- $(grep -m1 "^$sd " "$D/slow.conf")
     R=$2; G=$3
     case "$R" in ''|*[!0-9]*) continue;; esac
     [ -n "$G" ] || continue
@@ -733,7 +803,7 @@ cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
   for c in $CH HSIN HSDNSQ; do iptables -N $c 2>/dev/null; done
   iptables -t nat -N HSDNSNAT 2>/dev/null
-  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips allowrate.conf bypass.conf bypass.ips slow.conf slowd.conf slow.ips kick.db names.db seen.db netday.db; do touch "$D/$f"; done
+  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips allowrate.conf bypass.conf bypass.ips slow.conf slowd.conf slow.ips sniblock.conf kick.db names.db seen.db netday.db; do touch "$D/$f"; done
   S_ALLOW=$(sig "$D/allow.conf" "$D/bypass.conf" "$D/slowd.conf")
   if [ "$S_ALLOW" != "$P_ALLOW" ] || [ $((CNT % 30)) -eq 0 ]; then
     resolve_all >/dev/null 2>&1 &
@@ -745,7 +815,7 @@ cycle() {
   resolve_ips
   record_seen
   policy_check
-  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips" "$D/allowrate.conf" "$D/bypass.ips" "$D/slow.conf" "$D/slow.ips")
+  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips" "$D/allowrate.conf" "$D/bypass.ips" "$D/slow.conf" "$D/slow.ips" "$D/sniblock.conf")
   S_IN=$(sig "$D/kick.db" "$D/devices.conf" "$D/settings.conf")
   S_BYP=$(sig "$D/bypass.ips" "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
   S_NET=$(sig "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
@@ -753,7 +823,7 @@ cycle() {
   FIX=""
   if ! hooks_ok; then FIX=1; P_CONF=""; P_NET=""; P_BLK=""; P_IN=""; P_NAT=""; fi
   if [ "$S_CONF" != "$P_CONF" ]; then
-    build_filter 2>>"$LOG"; build_dns 2>>"$LOG"; build_vpn_chain 2>>"$LOG"; build_slow 2>>"$LOG"
+    build_filter 2>>"$LOG"; build_dns 2>>"$LOG"; build_vpn_chain 2>>"$LOG"; build_sni 2>>"$LOG"; build_slow 2>>"$LOG"
     P_CONF="$S_CONF"; P_NET=""; P_BLK=""
   fi
   [ "$S_NET" != "$P_NET" ] && { build_rate 2>>"$LOG"; P_NET="$S_NET"; }
@@ -761,6 +831,10 @@ cycle() {
   [ "$S_IN" != "$P_IN" ] && { build_in 2>>"$LOG"; P_IN="$S_IN"; }
   [ -n "$FIX" ] && hook_all 2>>"$LOG"
   iptables -t nat -C PREROUTING -j HSDNSNAT 2>/dev/null || iptables -t nat -I PREROUTING 1 -j HSDNSNAT 2>>"$LOG"
+  if [ "$CM_OK" = "1" ]; then
+    iptables -t mangle -N HSSNI 2>/dev/null
+    iptables -t mangle -C FORWARD -i "$IF" -j HSSNI 2>/dev/null || iptables -t mangle -I FORWARD 1 -i "$IF" -j HSSNI 2>>"$LOG"
+  fi
   daemon_ensure
   DA=0; daemon_alive && DA=1
   S_NAT="$TRAFFIC_LOG$DA$REDIR_DNS$REDIR_PORT$TRAF_PORT$IF"

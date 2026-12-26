@@ -12,7 +12,7 @@ pkill -f 'roottem.Daemo[n]'
 for T in iptables ip6tables; do
   while $T -D FORWARD -i "$OLDIF" -j HSFILTER 2>/dev/null; do :; done
 done
-for f in settings.conf devices.conf domains.conf devdom.conf allow.conf allowrate.conf bypass.conf slow.conf slowd.conf; do
+for f in settings.conf devices.conf domains.conf devdom.conf allow.conf allowrate.conf bypass.conf slow.conf slowd.conf sniblock.conf; do
   cp "$S/$f" "$D/$f" || { echo "ERROR: no se pudo copiar $f"; exit 1; }
 done
 touch "$D/usage.db"

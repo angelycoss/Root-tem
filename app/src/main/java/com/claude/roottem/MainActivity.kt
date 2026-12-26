@@ -949,6 +949,9 @@ class MainActivity : Activity() {
         c2.addView(btn("Actualizar", false) { loadState() })
     }
 
+    /** El servicio antiguo contaba con 32 bits y los datos pasaban a negativo al superar 2 GB: se corrige al leer. */
+    private fun fix32(v: Long): Long = if (v < 0) v + 4294967296L else v
+
     private fun loadState() {
         val iface = st.iface
         thread {
@@ -979,7 +982,7 @@ class MainActivity : Activity() {
                     }
                     "##USAGE" -> {
                         val p = t.split(" ")
-                        if (p.size >= 3) u[p[0]] = Pair(p[1].toLongOrNull() ?: 0L, p[2].toLongOrNull() ?: 0L)
+                        if (p.size >= 3) u[p[0]] = Pair(fix32(p[1].toLongOrNull() ?: 0L), fix32(p[2].toLongOrNull() ?: 0L))
                     }
                     "##NAMES" -> {
                         val i = t.indexOf(' ')
@@ -993,7 +996,7 @@ class MainActivity : Activity() {
                         val p = t.split(" ")
                         if (p.size >= 10) {
                             val a = LongArray(10)
-                            for (k in 0 until 10) a[k] = p[k].toLongOrNull() ?: 0L
+                            for (k in 0 until 10) a[k] = (p[k].toLongOrNull() ?: 0L).let { v -> if (k in intArrayOf(1, 2, 3, 4, 6, 7)) fix32(v) else v }
                             nd.add(a)
                         }
                     }
@@ -1451,6 +1454,8 @@ class MainActivity : Activity() {
         c1.addView(btn("Añadir lista: anuncios y rastreo", false) { addPreset(presetAds) })
         c1.addView(btn("Añadir lista EXTENSA de anuncios y rastreadores", true) { addBigAds() })
         c1.addView(btn("Vaciar lista", false) { st.saveDomains(emptyList()); markDirty(); renderDomains() })
+        sw(c1, "Bloqueo extra por nombre en HTTPS (SNI)", st.sniBlock) { st.sniBlock = it }
+        text(c1, "Además del bloqueo por DNS, corta las conexiones HTTPS/HTTP cuyo nombre de sitio esté en esta lista, aunque el aparato use otro DNS o DNS cifrado. Solo se aplica si la lista tiene 80 dominios o menos (con la lista extensa de anuncios se desactiva para no frenar el teléfono). Los dominios de perfiles apagados siempre se cortan así.", 11f, false, grey)
         text(c1, "Para bloquear dominios solo a un aparato, usa el botón \"Dominios\" de ese aparato en la pestaña Dispositivos.", 11f, false, grey)
 
         val cA = card()
@@ -1478,7 +1483,9 @@ class MainActivity : Activity() {
         slowBox.orientation = LinearLayout.VERTICAL
         cS.addView(slowBox)
         cS.addView(btn("Añadir dominio lento", true) { slowDialog() })
-        text(cS, "Como en los dominios permitidos, la app averigua las IP del dominio cada 5 minutos; los sitios con muchísimas direcciones se reducirán solo en parte.", 11f, false, grey)
+        text(cS, "Cómo se aplica: la app reconoce la conexión por el nombre del sitio que el aparato pide en HTTPS/HTTP (SNI o cabecera Host), así que funciona aunque el sitio use muchas IP distintas. Además usa las IP que averigua cada 5 minutos como apoyo. Aplica a los dominios de la lista de arriba y a los de los perfiles.", 11f, false, grey)
+        sw(cS, "Bloquear QUIC (UDP 443)", st.blockQuic) { st.blockQuic = it }
+        text(cS, "Chrome, YouTube y otras apps de Google usan QUIC, que va cifrado y no deja ver el nombre del sitio. Si activas esto, esas apps vuelven a HTTPS normal y el límite por dominio sí les funciona. Afecta a todos los aparatos.", 11f, false, grey)
 
         val c2 = card()
         text(c2, "Cierra las salidas", 16f, true)

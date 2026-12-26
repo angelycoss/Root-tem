@@ -176,6 +176,14 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
         get() = b("neoInit", false)
         set(v) = putB("neoInit", v)
 
+    var blockQuic: Boolean
+        get() = b("blockQuic", false)
+        set(v) = putB("blockQuic", v)
+
+    var sniBlock: Boolean
+        get() = b("sniBlock", true)
+        set(v) = putB("sniBlock", v)
+
     var portalOn: Boolean
         get() = b("portalOn", true)
         set(v) = putB("portalOn", v)
@@ -405,6 +413,8 @@ object ConfGen {
                 "TRAF_UP='" + st.trafUp + "'\n" +
                 "ALLOW_RATE=" + st.allowRate + "\n" +
                 "PORTAL=" + (if (st.portalOn) 1 else 0) + "\n" +
+                "BLOCK_QUIC=" + (if (st.blockQuic) 1 else 0) + "\n" +
+                "SNI_BLOCK=" + (if (st.sniBlock) 1 else 0) + "\n" +
                 "STRICT=" + (if (st.strict) 1 else 0) + "\n" +
                 "SCHED_ON=" + (if (st.schedOn) 1 else 0) + "\n" +
                 "SCHED_START=" + st.schedStart + "\n" +
@@ -442,6 +452,8 @@ object ConfGen {
         for ((d, r) in st.slowList()) slowAdd(d, r, "g" + (gi++))
         File(dir, "slow.conf").writeText(slowSb.toString())
         File(dir, "slowd.conf").writeText(slowSeen.joinToString("") { it + "\n" })
+        val sniList = st.domains().filter { !it.contains('/') && !it.matches(Regex("^[0-9.]+$")) }
+        File(dir, "sniblock.conf").writeText(if (sniList.size <= 80) sniList.joinToString("") { it + "\n" } else "")
         val allowAll = LinkedHashSet<String>(st.allowDomains())
         for (pf in profs) if (pf.enabled && pf.open) allowAll.addAll(pf.doms.keys)
         File(dir, "allow.conf").writeText(allowAll.joinToString("") { it + "\n" })

@@ -5,6 +5,8 @@ IF=swlan0; VIF=tun0; VPN_TABLE=200
 pkill -f 'hotspot-[f]ilter'
 pkill -f 'roottem.Daemo[n]'
 pkill -f 'roottem.Porta[l]'
+while iptables -t mangle -D FORWARD -i "$IF" -j HSSNI 2>/dev/null; do :; done
+iptables -t mangle -F HSSNI 2>/dev/null; iptables -t mangle -X HSSNI 2>/dev/null
 while iptables -t nat -D PREROUTING -j HSPORTAL 2>/dev/null; do :; done
 iptables -t nat -F HSPORTAL 2>/dev/null; iptables -t nat -X HSPORTAL 2>/dev/null
 while iptables -D FORWARD -j HSPORTF 2>/dev/null; do :; done
