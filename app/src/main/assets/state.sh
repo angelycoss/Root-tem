@@ -12,4 +12,8 @@ echo "##SEEN"
 cat "$D/seen.db" 2>/dev/null
 echo "##NETDAY"
 tail -n 35 "$D/netday.db" 2>/dev/null
+echo "##DIAG"
+cat "$D/diag.now" 2>/dev/null
+echo "##ERRLOG"
+tail -n 80 "$D/errors.log" 2>/dev/null
 echo "##END"

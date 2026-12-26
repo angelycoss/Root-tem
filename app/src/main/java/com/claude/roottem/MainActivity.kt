@@ -39,6 +39,10 @@ class MainActivity : Activity() {
     private lateinit var page: LinearLayout
     private lateinit var banner: TextView
     private lateinit var statusBox: LinearLayout
+    private lateinit var errBox: LinearLayout
+    private var diagNow = ""
+    private var errLog = ArrayList<String>()
+    private var errOpen = false
     private lateinit var devBox: LinearLayout
     private lateinit var connBox: LinearLayout
     private lateinit var domBox: LinearLayout
@@ -506,6 +510,13 @@ class MainActivity : Activity() {
         c1.addView(statusBox)
         c1.addView(btn("Actualizar estado", false) { refreshStatus() })
 
+        val ce = card()
+        text(ce, "Registro de errores del internet compartido", 16f, true)
+        text(ce, "Avisa cuando los aparatos del hotspot se quedan sin internet y dice dónde está probablemente el fallo. En rojo: el internet se cortó. En naranja: aviso o decisión de la app. En verde: restablecido.", 12f, false, grey)
+        errBox = LinearLayout(this)
+        errBox.orientation = LinearLayout.VERTICAL
+        ce.addView(errBox)
+
         val cip = card()
         text(cip, "IP de Internet y ubicación", 16f, true)
         ipBox = LinearLayout(this)
@@ -583,6 +594,46 @@ class MainActivity : Activity() {
         text(c3, "Herramientas", 16f, true)
         c3.addView(btn("Ver reglas activas y contadores", false) { showRules() })
         c3.addView(btn("Quitar todo (desactivar filtros)", false) { confirmRemove() })
+    }
+
+    private fun levelColor(l: String): Int = when (l) {
+        "R" -> Color.parseColor("#C62828")
+        "N" -> Color.parseColor("#EF6C00")
+        "V" -> Color.parseColor("#2E7D32")
+        else -> grey
+    }
+
+    private fun renderErrors() {
+        if (!::errBox.isInitialized) return
+        errBox.removeAllViews()
+        val fmt = java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
+        val d = diagNow.split("|", limit = 3)
+        if (d.size == 3) {
+            val t = text(errBox, "● Ahora: " + d[2], 13f, true, levelColor(d[1]))
+            t.setPadding(0, dp(8), 0, dp(4))
+        } else text(errBox, "Aún no hay datos del diagnóstico (el servicio los genera cada 10 segundos; pulsa Aplicar cambios si nunca lo has hecho con esta versión).", 12f, false, grey).setPadding(0, dp(8), 0, 0)
+        val items = ArrayList<List<String>>()
+        for (l in errLog.reversed()) {
+            val p = l.split("|", limit = 3)
+            if (p.size == 3) items.add(p)
+        }
+        if (items.isEmpty()) {
+            text(errBox, "El registro está vacío: no se ha detectado ningún corte.", 12f, false, grey)
+            return
+        }
+        val show = if (errOpen) items else items.take(3)
+        for (p in show) {
+            val ts = (p[0].toLongOrNull() ?: 0L) * 1000
+            val t = text(errBox, fmt.format(java.util.Date(ts)) + "  " + p[2], 13f, p[1] == "R", levelColor(p[1]))
+            t.setPadding(0, dp(6), 0, 0)
+        }
+        if (items.size > 3) errBox.addView(btn(if (errOpen) "Ver solo lo último" else "Ver todo el registro (" + items.size + ")", false) { errOpen = !errOpen; renderErrors() })
+        errBox.addView(btn("Borrar registro", false) {
+            thread {
+                Root.run("rm -f /data/adb/roottem/errors.log", 10)
+                runOnUiThread { errLog = ArrayList(); renderErrors(); toast("Registro borrado.") }
+            }
+        })
     }
 
     private fun renderHome() {
@@ -788,6 +839,8 @@ class MainActivity : Activity() {
             val nm = HashMap<String, String>()
             val seenL = ArrayList<String>()
             val nd = ArrayList<LongArray>()
+            var dnow = ""
+            val elog = ArrayList<String>()
             var sec = ""
             for (l in r.out.lines()) {
                 val t = l.trim()
@@ -812,6 +865,8 @@ class MainActivity : Activity() {
                         if (i > 0) nm[t.substring(0, i)] = t.substring(i + 1).trim()
                     }
                     "##SEEN" -> { Mac.norm(t)?.let { seenL.add(it) } }
+                    "##DIAG" -> dnow = t
+                    "##ERRLOG" -> elog.add(t)
                     "##NETDAY" -> {
                         val p = t.split(" ")
                         if (p.size >= 10) {
@@ -833,6 +888,9 @@ class MainActivity : Activity() {
                 names = nm
                 seenMacs = seenL
                 netday = nd
+                diagNow = dnow
+                errLog = elog
+                renderErrors()
                 updateHistory()
                 renderDevices()
                 renderHome()
@@ -1930,6 +1988,99 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun vcmp(a: String, b: String): Int {
+        val x = a.split(".").map { it.toIntOrNull() ?: 0 }
+        val y = b.split(".").map { it.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = (x.getOrElse(i) { 0 }).compareTo(y.getOrElse(i) { 0 })
+            if (d != 0) return d
+        }
+        return 0
+    }
+
+    private fun canInstallHere(): Boolean {
+        if (packageManager.canRequestPackageInstalls()) return true
+        toast("Permite a Root-tem instalar apps: activa el permiso en la pantalla que se abre y vuelve a intentarlo.")
+        try {
+            startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:" + packageName)))
+        } catch (e: Exception) {
+        }
+        return false
+    }
+
+    private fun buildUpdateCard() {
+        val c = card()
+        text(c, "Actualización de la app", 16f, true)
+        text(c, "Versión instalada: " + Upd.name() + " (" + Upd.code(this) + ")", 13f)
+        val msg = text(c, "Pulsa «Buscar actualización» para comparar versiones.", 12f, false, grey)
+        msg.setPadding(0, dp(4), 0, dp(4))
+        val acts = LinearLayout(this)
+        acts.orientation = LinearLayout.VERTICAL
+        c.addView(acts)
+        fun say(t: String) = runOnUiThread { msg.text = t }
+        fun installFile(f: java.io.File) {
+            runOnUiThread {
+                if (!canInstallHere()) { say("Falta el permiso de instalación. Actívalo y pulsa de nuevo."); return@runOnUiThread }
+                val e = Upd.install(this, f)
+                msg.text = if (e == null) "Android te pedirá confirmar la instalación." else "No se pudo instalar: " + e
+            }
+        }
+        c.addView(btn("Buscar actualización", true) {
+            acts.removeAllViews()
+            msg.text = "Buscando..."
+            thread {
+                val myCode = Upd.code(this)
+                val lines = ArrayList<String>()
+                val todo = ArrayList<Pair<String, () -> Unit>>()
+                if (Remote.admin) {
+                    val hv = Upd.hostVersion()
+                    if (hv == null) lines.add("Host: no responde.")
+                    else {
+                        lines.add("Host: versión " + hv.second + " (" + hv.first + ").")
+                        if (hv.first > myCode) todo.add(Pair("Actualizar ESTE teléfono desde el host (" + hv.second + ")") {
+                            thread {
+                                val r = Upd.pull(this) { say(it) }
+                                if (r.first == null) say("Falló la descarga: " + r.second) else installFile(r.first!!)
+                            }
+                        })
+                        else if (hv.first < myCode) todo.add(Pair("Actualizar el HOST desde este teléfono (" + Upd.name() + ")") {
+                            say("Enviando al host...")
+                            thread {
+                                val e = Upd.push(this) { say(it) }
+                                if (e.isNotEmpty()) { say("Falló: " + e); return@thread }
+                                say("El host está instalando la nueva versión. Espera unos 30 segundos...")
+                                var ok = false
+                                for (k in 1..24) {
+                                    Thread.sleep(5000)
+                                    val v = Upd.hostVersion()
+                                    if (v != null && v.first >= myCode) { ok = true; break }
+                                }
+                                say(if (ok) "Host actualizado a la versión " + Upd.name() + "." else "No pude confirmar la actualización del host. Revisa el host o vuelve a comprobar en un minuto.")
+                            }
+                        })
+                        else lines.add("Los dos teléfonos tienen la misma versión.")
+                    }
+                } else lines.add("Para actualizar entre dos teléfonos, conecta uno como administrador del otro (Modo host / Modo admin).")
+                val g = Upd.github()
+                if (g == null) lines.add("GitHub: no se pudo consultar (¿sin internet?).")
+                else {
+                    lines.add("GitHub: última versión " + g.name + ".")
+                    if (vcmp(g.name, Upd.name()) > 0) todo.add(Pair("Descargar e instalar " + g.name + " desde GitHub") {
+                        thread {
+                            val r = Upd.download(this, g.url) { say(it) }
+                            if (r.first == null) say("Falló la descarga: " + r.second) else installFile(r.first!!)
+                        }
+                    })
+                }
+                runOnUiThread {
+                    msg.text = lines.joinToString("\n") + (if (todo.isEmpty()) "\nNo hay nada que actualizar." else "")
+                    for (t in todo) acts.addView(btn(t.first, false) { t.second() })
+                }
+            }
+        })
+        text(c, "Solo se aceptan APK de Root-tem con la misma firma. Android pide confirmación al instalar en este teléfono; en el host (con root) se instala sin preguntar y el modo host se reactiva solo.", 11f, false, grey)
+    }
+
     private fun renderHost() {
         if (!::hostBox.isInitialized) return
         hostBox.removeAllViews()
@@ -1960,6 +2111,7 @@ class MainActivity : Activity() {
 
     private fun buildSettings() {
         buildRemoteCard()
+        buildUpdateCard()
         val c1 = card()
         text(c1, "Límite de velocidad global", 16f, true)
         text(c1, "Se aplica a cada aparato que no tenga su propio límite, en subida y en bajada.", 12f, false, grey)

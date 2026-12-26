@@ -480,6 +480,160 @@ agh_start() {
   (cd "$AGH_DIR" && nohup ./AdGuardHome -w "$AGH_DIR" >/dev/null 2>&1 &)
 }
 
+# ---- diagnostico: registro de errores en espanol (errors.log / diag.now) ----
+dlog() {
+  echo "$(date +%s)|$1|$2" >> "$D/errors.log"
+  n=$(wc -l < "$D/errors.log" 2>/dev/null)
+  if [ "${n:-0}" -gt 220 ]; then tail -n 150 "$D/errors.log" > "$D/errors.tmp" && mv -f "$D/errors.tmp" "$D/errors.log"; fi
+}
+pg() { ping -c 1 -W 2 "$@" >/dev/null 2>&1; }
+nm_of() {
+  n=$(grep -i "^$1 " "$D/names.db" 2>/dev/null | head -1 | cut -d' ' -f2-)
+  if [ -n "$n" ]; then echo "$n ($1)"; else echo "$1"; fi
+}
+gw_of() {
+  g=$(ip route show table wlan0 2>/dev/null | grep '^default' | head -1 | sed 's/.* via \([0-9.]*\).*/\1/')
+  [ -z "$g" ] && g=$(ip route get 8.8.8.8 2>/dev/null | grep -o 'via [0-9.]*' | head -1 | cut -d' ' -f2)
+  [ -z "$g" ] && g=$(getprop dhcp.wlan0.gateway)
+  echo "$g"
+}
+diag_eval() {
+  DCODE=OK; DLVL=V; DTXT="Todo bien: el A12 tiene internet y lo comparte."
+  if ! ip link show "$IF" 2>/dev/null | grep -q "LOWER_UP"; then
+    DCODE=HOTSPOT_OFF; DLVL=I; DTXT="El hotspot esta apagado, no se comparte internet."; return
+  fi
+  UPI=""
+  ip -4 addr show wlan0 2>/dev/null | grep -q "inet " && UPI=wlan0
+  if [ -z "$UPI" ]; then
+    for i in $(ls /sys/class/net 2>/dev/null); do
+      case "$i" in ccmni*|rmnet_data*|rmnet[0-9]*|seth_*)
+        if ip -4 addr show "$i" 2>/dev/null | grep -q "inet "; then UPI="$i"; break; fi;;
+      esac
+    done
+  fi
+  if [ -z "$UPI" ]; then
+    DCODE=NO_LINK; DLVL=R
+    DTXT="El A12 se quedo sin conexion: el Wi-Fi del Starlink (wlan0) no tiene IP y no hay datos moviles. Causa probable: se perdio la senal del Starlink, el Starlink se reinicio o una app (por ejemplo la de mesh) corto el Wi-Fi. Prueba apagar y encender el Wi-Fi del A12."
+    return
+  fi
+  if [ "$UPI" = "wlan0" ]; then
+    G=$(gw_of)
+    if [ -n "$G" ] && ! { pg -I wlan0 "$G" || pg -I wlan0 "$G"; }; then
+      DCODE=NO_GW; DLVL=R
+      DTXT="El A12 esta conectado al Wi-Fi pero no alcanza el router del Starlink ($G). Causa probable: senal muy debil, router saturado o el Starlink se esta reiniciando. Acerca el A12 al Starlink."
+      return
+    fi
+  fi
+  if ! { pg -I "$UPI" 8.8.8.8 || pg -I "$UPI" 1.1.1.1 || pg -I "$UPI" 8.8.8.8; }; then
+    DCODE=NO_INET; DLVL=R
+    DTXT="El A12 llega al router pero no hay salida a internet. Causa probable: el Starlink no tiene satelite (obstruccion, nube o reinicio) o su plan/cuenta esta suspendido. El fallo esta fuera del A12."
+    return
+  fi
+  if [ "$VPN_ON" = "1" ]; then
+    if ! ip link show "$VIF" >/dev/null 2>&1; then
+      DCODE=NO_VPN; DLVL=R
+      DTXT="La VPN esta activada en la app pero la interfaz $VIF no existe: la VPN no esta conectada. Con el interruptor de seguridad, los aparatos del hotspot se quedan sin internet. Conecta Proton VPN o apaga la VPN en la app."
+      return
+    fi
+    if ! { pg -I "$VIF" 8.8.8.8 || pg -I "$VIF" 1.1.1.1; }; then
+      DCODE=VPN_DEAD; DLVL=R
+      DTXT="La VPN esta conectada ($VIF) pero no deja pasar trafico. Causa probable: servidor de Proton caido o conexion colgada. Reconecta la VPN o prueba otro servidor."
+      return
+    fi
+  fi
+  if ping -c 1 -W 3 www.google.com 2>&1 | grep -qi "unknown host\|bad address\|name or service\|not known"; then
+    DCODE=NO_DNS; DLVL=R
+    DTXT="Hay internet por IP pero no se resuelven nombres (DNS). Los aparatos veran paginas que no cargan. Causa probable: el DNS del Starlink o de la VPN no responde."
+    return
+  fi
+  if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" != "1" ]; then
+    DCODE=NO_FWD; DLVL=R
+    DTXT="El A12 tiene internet pero tiene apagado el reenvio de paquetes (ip_forward=0): no pasa trafico a los aparatos. Apaga y enciende el hotspot."
+    return
+  fi
+  if ! iptables -t nat -S 2>/dev/null | grep -q -e MASQUERADE -e SNAT; then
+    DCODE=NO_NAT; DLVL=N
+    DTXT="El A12 tiene internet pero no se ve la regla de NAT del hotspot (puede ser un falso aviso). Si los aparatos no navegan, apaga y enciende el hotspot."
+    return
+  fi
+  if [ "$TRAFFIC_LOG" = "1" ] && ! daemon_alive; then
+    DCODE=NO_DAEMON; DLVL=N
+    DTXT="El servicio de registro de trafico (DNS de la app) no responde. La app quita la redireccion del DNS para que los aparatos no pierdan internet."
+    return
+  fi
+}
+diag_loop() {
+  [ "$NOW" = "now" ] || sleep 25
+  PC=OK; CC=0; LASTLOG=OK; BADSINCE=0; UNKS=""; DROPP=0; UQ=0
+  BLKP=$(cat "$D/blocked" 2>/dev/null)
+  while true; do
+    load
+    diag_eval
+    NT=$(date +%s)
+    echo "$NT|$DLVL|$DTXT" > "$D/diag.now"
+    if [ "$DCODE" = "$PC" ]; then CC=$((CC+1)); else PC="$DCODE"; CC=1; fi
+    if [ "$CC" -ge 2 ] && [ "$DCODE" != "$LASTLOG" ]; then
+      case "$DCODE" in
+        OK)
+          case "$LASTLOG" in HOTSPOT_OFF) ;; *)
+            dur=$((NT-BADSINCE)); if [ "$dur" -ge 120 ]; then dt="$((dur/60)) min"; else dt="$dur s"; fi
+            dlog V "Internet restablecido. Estuvo cortado unos $dt.";; esac;;
+        HOTSPOT_OFF) ;;
+        *)
+          case "$LASTLOG" in OK|HOTSPOT_OFF) BADSINCE=$NT;; esac
+          dlog "$DLVL" "$DTXT";;
+      esac
+      LASTLOG="$DCODE"
+    fi
+    # aparatos cortados por la app (apagado, horario, plan vencido, sin datos, expulsado)
+    BLKN=$(cat "$D/blocked" 2>/dev/null)
+    if [ "$BLKN" != "$BLKP" ]; then
+      echo "$BLKN" | while read bm br; do
+        [ -z "$bm" ] && continue
+        echo "$BLKP" | grep -q "^$bm $br\$" && continue
+        case "$br" in
+          off) t="se le apago el internet a mano";;
+          horario) t="esta fuera de su horario de conexion";;
+          vencido) t="su plan de datos vencio";;
+          cuota) t="gasto todos sus datos";;
+          expulsado) t="fue expulsado temporalmente";;
+          *) t="la app le corto el internet";;
+        esac
+        dlog N "$(nm_of "$bm") sin internet: $t. No es un fallo, lo decide la configuracion de la app."
+      done
+      echo "$BLKP" | while read bm br; do
+        [ -z "$bm" ] && continue
+        echo "$BLKN" | grep -q "^$bm " && continue
+        dlog V "$(nm_of "$bm") volvio a tener internet."
+      done
+      BLKP="$BLKN"
+    fi
+    # aparatos no registrados que intentan salir (MAC aleatoria o aparato nuevo)
+    set -- $(iptables -L HSFILTER -n -v -x 2>/dev/null | grep ' DROP ' | tail -1)
+    DR=${1:-0}; case "$DR" in ''|*[!0-9]*) DR=0;; esac
+    DD=$((DR-DROPP)); [ "$DD" -lt 0 ] && DD=$DR
+    DROPP=$DR
+    UNKN=""
+    if [ "$DD" -gt 20 ]; then
+      for m in $(ip neigh show dev "$IF" 2>/dev/null | grep -v -e FAILED -e INCOMPLETE | grep -o 'lladdr [0-9a-fA-F:]*' | cut -d' ' -f2 | tr 'A-Z' 'a-z' | sort -u); do
+        grep -qi "^$m " "$D/devices.conf" 2>/dev/null && continue
+        c=$(echo "$m" | cut -c2)
+        case "$c" in 2|6|a|e) UNKN="$UNKN $m(MAC aleatoria)";; *) UNKN="$UNKN $m";; esac
+      done
+    fi
+    if [ -n "$UNKN" ]; then
+      if [ "$UNKN" != "$UNKS" ]; then
+        dlog R "Se esta bloqueando el internet de aparatos que no estan en la lista blanca:$UNKN. Causa probable: el aparato usa MAC aleatoria o es nuevo. Ponle MAC del telefono en su Wi-Fi y dale permiso desde el historial."
+        UNKS="$UNKN"
+      fi
+      UQ=0
+    else
+      UQ=$((UQ+1)); [ "$UQ" -ge 3 ] && UNKS=""
+    fi
+    sleep 10
+  done
+}
+
 cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
   for c in $CH HSIN HSDNSQ; do iptables -N $c 2>/dev/null; done
@@ -530,6 +684,7 @@ main() {
   ip6tables -S FORWARD >/dev/null 2>&1 && TS="iptables ip6tables"
   load
   probe
+  diag_loop &
   while true; do
     load
     cycle

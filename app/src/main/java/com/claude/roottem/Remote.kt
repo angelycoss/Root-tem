@@ -550,6 +550,10 @@ class HostServer(private val ctx: Context) {
                 val x = ConfGen.applyAll(ctx, Store(ctx))
                 r.put("ok", true).put("code", x.code).put("out", x.out)
             }
+            "ver" -> r.put("ok", true).put("code", Upd.code(ctx)).put("version", BuildConfig.VERSION_NAME)
+            "getapk" -> return Upd.hostGet(ctx, a)
+            "putapk" -> return Upd.hostPut(ctx, a)
+            "installapk" -> return Upd.hostInstall(ctx)
             "ipinfo" -> r.put("ok", true).put("res", IpProbe.probeHost(a.optBoolean("vpn"), a.optString("iface")))
             else -> r.put("ok", false).put("err", "orden desconocida")
         }
@@ -598,6 +602,6 @@ class HostService : Service() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, i: Intent) {
-        if (i.action == Intent.ACTION_BOOT_COMPLETED && HostCfg.enabled(ctx)) HostCfg.start(ctx)
+        if ((i.action == Intent.ACTION_BOOT_COMPLETED || i.action == Intent.ACTION_MY_PACKAGE_REPLACED) && HostCfg.enabled(ctx)) HostCfg.start(ctx)
     }
 }
