@@ -91,6 +91,25 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
 
     fun saveAllowDomains(d: Collection<String>) = put("allowDomains", d.joinToString("\n"))
 
+    var allowRate: Int
+        get() = p.getInt("allowRate", 0)
+        set(v) = p.edit().putInt("allowRate", v).apply()
+
+    fun allowRates(): LinkedHashMap<String, Int> {
+        val m = LinkedHashMap<String, Int>()
+        for (l in s("allowRates", "").split("\n")) {
+            val x = l.trim().split(" ")
+            if (x.size == 2) x[1].toIntOrNull()?.let { if (it > 0) m[x[0]] = it }
+        }
+        return m
+    }
+
+    fun setAllowRate(d: String, kb: Int) {
+        val m = allowRates()
+        if (kb <= 0) m.remove(d) else m[d] = kb
+        put("allowRates", m.entries.joinToString("\n") { it.key + " " + it.value })
+    }
+
     var trafficLog: Boolean
         get() = b("trafficLog", false)
         set(v) = putB("trafficLog", v)
@@ -369,6 +388,7 @@ object ConfGen {
                 "TRAFFIC_LOG=" + (if (st.trafficLog) 1 else 0) + "\n" +
                 "TRAF_PORT=5354\n" +
                 "TRAF_UP='" + st.trafUp + "'\n" +
+                "ALLOW_RATE=" + st.allowRate + "\n" +
                 "STRICT=" + (if (st.strict) 1 else 0) + "\n" +
                 "SCHED_ON=" + (if (st.schedOn) 1 else 0) + "\n" +
                 "SCHED_START=" + st.schedStart + "\n" +
@@ -407,6 +427,7 @@ object ConfGen {
         File(dir, "slow.conf").writeText(slowSb.toString())
         File(dir, "slowd.conf").writeText(slowSeen.joinToString("") { it + "\n" })
         File(dir, "allow.conf").writeText(st.allowDomains().joinToString("") { it + "\n" })
+        File(dir, "allowrate.conf").writeText(st.allowRates().entries.joinToString("") { it.key + " " + it.value + "\n" })
         File(dir, "domains.conf").writeText((st.domains() + offDomains).joinToString("") { it + "\n" })
         Root.asset(ctx, "hotspot-filter.sh")
         Root.asset(ctx, "kick.sh")

@@ -11,7 +11,7 @@ load() {
   IF=swlan0; USE_RATE=1; RATE=300; VPN_ON=0; VIF=tun0; VPN_KILL=1; VPN_TABLE=200
   DNS_BLOCK=1; BLOCK_DOT=0; REDIR_DNS=0; REDIR_PORT=5353; AGH_AUTO=0; AGH_DIR=""
   SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127; STRICT=0
-  TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1
+  TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1; ALLOW_RATE=0
   [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 }
 sig() { cat "$@" 2>/dev/null | md5sum | cut -d' ' -f1; }
@@ -215,13 +215,29 @@ policy_check() {
 
 # ---- construcción de reglas ----
 allow_ips() { cut -d' ' -f2 "$D/allow.ips" 2>/dev/null | sort -u; }
+arate() {
+  r=$(grep -m1 "^$1 " "$D/allowrate.conf" 2>/dev/null | cut -d' ' -f2)
+  case "$r" in ''|*[!0-9]*) r=${ALLOW_RATE:-0};; esac
+  case "$r" in ''|*[!0-9]*) r=0;; esac
+  echo "$r"
+}
+# regla hashlimit de dominios permitidos: $1=cadena $2=nombre $3=modo $4=KB/s, resto = criterio
+alim() {
+  CHN=$1; HN=$2; HM=$3; HR=$4; shift 4
+  iptables -A $CHN "$@" -m hashlimit --hashlimit-name "$HN" --hashlimit-mode $HM --hashlimit-above "${HR}kb/s" --hashlimit-burst "${HR}kb" -j DROP
+}
 
 build_filter() {
   for T in $TS; do
     $T -F HSFILTER
     while read M R Q rest; do [ -n "$M" ] && $T -A HSFILTER -m mac --mac-source "$M" -j RETURN; done < "$D/devices.conf"
     if [ "$T" = "iptables" ]; then
-      for a in $(allow_ips); do iptables -A HSFILTER -d "$a" -j RETURN; done
+      while read ad aa; do
+        [ -z "$aa" ] && continue
+        AR=$(arate "$ad")
+        [ "$AR" -gt 0 ] && alim HSFILTER "alu$AR" srcip "$AR" -d "$aa"
+        iptables -A HSFILTER -d "$aa" -j RETURN
+      done < "$D/allow.ips"
     fi
     $T -A HSFILTER -j DROP
   done
@@ -269,13 +285,30 @@ build_blk() {
   while read M reason; do
     [ -z "$M" ] && continue
     ip=$(ipof "$M")
-    for a in $AIPS; do
-      iptables -A HSBLK -i "$IF" -m mac --mac-source "$M" -d "$a" -j RETURN
-      [ -n "$ip" ] && iptables -A HSBLK -o "$IF" -s "$a" -d "$ip" -j RETURN
-    done
+    while read ad aa; do
+      [ -z "$aa" ] && continue
+      AR=$(arate "$ad")
+      [ "$AR" -gt 0 ] && alim HSBLK "alu$AR" srcip "$AR" -i "$IF" -m mac --mac-source "$M" -d "$aa"
+      iptables -A HSBLK -i "$IF" -m mac --mac-source "$M" -d "$aa" -j RETURN
+      if [ -n "$ip" ]; then
+        [ "$AR" -gt 0 ] && alim HSBLK "ald$AR" dstip "$AR" -o "$IF" -s "$aa" -d "$ip"
+        iptables -A HSBLK -o "$IF" -s "$aa" -d "$ip" -j RETURN
+      fi
+    done < "$D/allow.ips"
     iptables -A HSBLK -i "$IF" -m mac --mac-source "$M" -j DROP
     [ -n "$ip" ] && iptables -A HSBLK -o "$IF" -d "$ip" -j DROP
   done < "$D/blocked"
+  # aparatos no registrados: limitar la bajada desde los dominios permitidos
+  while read um uip; do
+    [ -z "$um" ] && continue
+    [ -z "$uip" ] && continue
+    grep -qi "^$um " "$D/devices.conf" 2>/dev/null && continue
+    while read ad aa; do
+      [ -z "$aa" ] && continue
+      AR=$(arate "$ad")
+      [ "$AR" -gt 0 ] && alim HSBLK "ald$AR" dstip "$AR" -o "$IF" -s "$aa" -d "$uip"
+    done < "$D/allow.ips"
+  done < "$D/ipmap"
 }
 dns_rule() { # $1 = dominio, resto = condiciones extra (por MAC); escribe una linea para iptables-restore
   d="$1"; shift
@@ -638,7 +671,7 @@ cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
   for c in $CH HSIN HSDNSQ; do iptables -N $c 2>/dev/null; done
   iptables -t nat -N HSDNSNAT 2>/dev/null
-  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips bypass.conf bypass.ips slow.conf slowd.conf slow.ips kick.db names.db seen.db netday.db; do touch "$D/$f"; done
+  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips allowrate.conf bypass.conf bypass.ips slow.conf slowd.conf slow.ips kick.db names.db seen.db netday.db; do touch "$D/$f"; done
   S_ALLOW=$(sig "$D/allow.conf" "$D/bypass.conf" "$D/slowd.conf")
   if [ "$S_ALLOW" != "$P_ALLOW" ] || [ $((CNT % 30)) -eq 0 ]; then
     resolve_all >/dev/null 2>&1 &
@@ -650,11 +683,11 @@ cycle() {
   resolve_ips
   record_seen
   policy_check
-  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips" "$D/bypass.ips" "$D/slow.conf" "$D/slow.ips")
+  S_CONF=$(sig "$D/settings.conf" "$D/devices.conf" "$D/domains.conf" "$D/devdom.conf" "$D/allow.ips" "$D/allowrate.conf" "$D/bypass.ips" "$D/slow.conf" "$D/slow.ips")
   S_IN=$(sig "$D/kick.db" "$D/devices.conf" "$D/settings.conf")
   S_BYP=$(sig "$D/bypass.ips" "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
   S_NET=$(sig "$D/ipmap" "$D/devices.conf" "$D/settings.conf")
-  S_BLK=$(sig "$D/blocked" "$D/ipmap" "$D/allow.ips")
+  S_BLK=$(sig "$D/blocked" "$D/ipmap" "$D/allow.ips" "$D/allowrate.conf" "$D/settings.conf" "$D/devices.conf")
   FIX=""
   if ! hooks_ok; then FIX=1; P_CONF=""; P_NET=""; P_BLK=""; P_IN=""; P_NAT=""; fi
   if [ "$S_CONF" != "$P_CONF" ]; then

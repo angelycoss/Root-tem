@@ -185,6 +185,74 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Remote.init(this)
+        if (AppLock.enabled(this)) showLock(true) { launchMain() } else launchMain()
+    }
+
+    private var lockView: View? = null
+    private var stoppedAt = 0L
+
+    override fun onStop() {
+        super.onStop()
+        stoppedAt = android.os.SystemClock.elapsedRealtime()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (uiReady && lockView == null && AppLock.enabled(this) && android.os.SystemClock.elapsedRealtime() - stoppedAt > 30000) showLock(false) {}
+    }
+
+    private fun showLock(first: Boolean, onOk: () -> Unit) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER
+        box.setBackgroundColor(Color.WHITE)
+        box.isClickable = true
+        box.setPadding(dp(28), dp(28), dp(28), dp(28))
+        text(box, "Root-tem bloqueada", 22f, true, green)
+        text(box, "Escribe tu contraseña para entrar.", 13f, false, grey).setPadding(0, dp(6), 0, dp(12))
+        val e = EditText(this)
+        e.setSingleLine(true)
+        e.hint = "Contraseña"
+        e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        box.addView(e)
+        val msg = text(box, "", 12f, false, red)
+        fun done() {
+            val v = lockView
+            if (v != null && !first) (v.parent as? android.view.ViewGroup)?.removeView(v)
+            lockView = null
+            onOk()
+        }
+        fun tryPw() {
+            val w = AppLock.wait(this)
+            if (w > 0) { msg.text = "Demasiados intentos. Espera " + w + " segundos."; return }
+            if (AppLock.check(this, e.text.toString())) done()
+            else { val w2 = AppLock.wait(this); msg.text = if (w2 > 0) "Contraseña incorrecta. Espera " + w2 + " segundos." else "Contraseña incorrecta."; e.setText("") }
+        }
+        box.addView(btn("Desbloquear", true) { tryPw() })
+        e.setOnEditorActionListener { _, _, _ -> tryPw(); true }
+        fun bio() {
+            if (android.os.Build.VERSION.SDK_INT < 29) return
+            try {
+                val bp = android.hardware.biometrics.BiometricPrompt.Builder(this)
+                    .setTitle("Desbloquear Root-tem")
+                    .setNegativeButton("Usar contraseña", mainExecutor, android.content.DialogInterface.OnClickListener { _, _ -> })
+                    .build()
+                bp.authenticate(android.os.CancellationSignal(), mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(r: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) { done() }
+                })
+            } catch (ex: Exception) {
+                msg.text = "No se pudo usar la huella: usa la contraseña."
+            }
+        }
+        if (AppLock.bioOn(this) && AppLock.bioAvailable(this)) {
+            box.addView(btn("Usar huella digital", false) { bio() })
+            h.postDelayed({ if (lockView != null) bio() }, 300)
+        }
+        lockView = box
+        if (first) setContentView(box) else addContentView(box, android.view.ViewGroup.LayoutParams(-1, -1))
+    }
+
+    private fun launchMain() {
         if (Remote.admin) {
             val tv = TextView(this)
             tv.text = "Conectando con el host " + Remote.hostIp() + "..."
@@ -1336,6 +1404,14 @@ class MainActivity : Activity() {
         allowBox = LinearLayout(this)
         allowBox.orientation = LinearLayout.VERTICAL
         cA.addView(allowBox)
+        val allowRateBtn = btn("", false) {}
+        fun allowRateLabel() { allowRateBtn.text = if (st.allowRate > 0) "Velocidad máxima global: " + st.allowRate + " KB/s (" + String.format("%.2f", st.allowRate / 1000.0) + " MB/s)" else "Velocidad máxima global: sin límite" }
+        allowRateLabel()
+        allowRateBtn.setOnClickListener {
+            askRate("Velocidad máxima de los dominios permitidos", st.allowRate) { v -> st.allowRate = v; markDirty(); allowRateLabel() }
+        }
+        cA.addView(allowRateBtn)
+        text(cA, "Se aplica por aparato, en subida y en bajada, a los aparatos sin acceso (no registrados, bloqueados o cortados). Cada dominio puede tener su propia velocidad con el botón «Velocidad» de su fila.", 11f, false, grey)
         cA.addView(btn("Permitir dominio", true) { addDomainDialog(1) })
         cA.addView(btn("Pegar lista de dominios permitidos", false) { pasteDomains(1) })
         cA.addView(btn("Vaciar lista", false) { st.saveAllowDomains(emptyList()); markDirty(); renderDomains() })
@@ -1465,8 +1541,13 @@ class MainActivity : Activity() {
 
     private fun renderDomains() {
         renderBlocked()
-        renderDomList(allowBox, st.allowDomains(), "Ningún dominio permitido.") { d ->
-            val x = st.allowDomains(); x.remove(d); st.saveAllowDomains(x)
+        renderDomList(allowBox, st.allowDomains(), "Ningún dominio permitido.", { d ->
+            val r = st.allowRates()[d] ?: 0
+            if (r > 0) r.toString() + " KB/s" else if (st.allowRate > 0) "global " + st.allowRate + " KB/s" else "sin límite"
+        }, { d ->
+            askRate("Velocidad de " + d, st.allowRates()[d] ?: 0) { v -> st.setAllowRate(d, v); markDirty(); renderDomains() }
+        }) { d ->
+            val x = st.allowDomains(); x.remove(d); st.saveAllowDomains(x); st.setAllowRate(d, 0)
         }
         if (::slowBox.isInitialized) renderSlow()
         if (::bypassBox.isInitialized) {
@@ -1476,7 +1557,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun renderDomList(box: LinearLayout, ds: Set<String>, empty: String, remove: (String) -> Unit) {
+    private fun renderDomList(box: LinearLayout, ds: Set<String>, empty: String, remove: (String) -> Unit) = renderDomList(box, ds, empty, null, null, remove)
+
+    private fun renderDomList(box: LinearLayout, ds: Set<String>, empty: String, info: ((String) -> String)?, speed: ((String) -> Unit)?, remove: (String) -> Unit) {
         box.removeAllViews()
         if (ds.isEmpty()) {
             text(box, empty, 13f, false, grey).setPadding(0, dp(8), 0, dp(4))
@@ -1488,9 +1571,14 @@ class MainActivity : Activity() {
             r.orientation = LinearLayout.HORIZONTAL
             r.gravity = Gravity.CENTER_VERTICAL
             val t = TextView(this)
-            t.text = d
+            t.text = if (info != null) d + "\n" + info(d) else d
             t.textSize = 14f
             r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            if (speed != null) {
+                val sb = small("Velocidad", green) { speed(d) }
+                sb.layoutParams = LinearLayout.LayoutParams(dp(90), dp(38))
+                r.addView(sb)
+            }
             val b = small("Quitar", red) {
                 remove(d)
                 markDirty()
@@ -1988,6 +2076,68 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun pwDialog(title: String, labels: List<String>, ok: String, onOk: (List<String>) -> Unit) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val es = ArrayList<EditText>()
+        for (l in labels) {
+            val e = EditText(this)
+            e.setSingleLine(true)
+            e.hint = l
+            e.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            box.addView(e)
+            es.add(e)
+        }
+        AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setPositiveButton(ok) { _, _ -> onOk(es.map { it.text.toString() }) }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    private fun buildLockCard() {
+        val c = card()
+        text(c, "Bloqueo de la app", 16f, true)
+        if (!AppLock.enabled(this)) {
+            text(c, "Desactivado. Si lo activas, la app pide contraseña (y huella si quieres) al abrirla y cuando vuelves a ella tras más de 30 segundos fuera.", 12f, false, grey)
+            c.addView(btn("Activar bloqueo con contraseña", true) {
+                pwDialog("Crear contraseña", listOf("Contraseña (mínimo 4 caracteres)", "Repite la contraseña"), "Activar") { v ->
+                    if (v[0].length < 4) toast("La contraseña es muy corta (mínimo 4 caracteres).")
+                    else if (v[0] != v[1]) toast("Las contraseñas no coinciden.")
+                    else { AppLock.set(this, v[0]); toast("Bloqueo activado."); recreateSettings() }
+                }
+            })
+            return
+        }
+        text(c, "Activado.", 13f, true, green)
+        val bioOk = AppLock.bioAvailable(this)
+        if (bioOk) {
+            val bs = Switch(this)
+            bs.text = "Desbloquear también con huella digital"
+            bs.isChecked = AppLock.bioOn(this)
+            bs.setPadding(0, dp(6), 0, dp(6))
+            bs.setOnCheckedChangeListener { _, v -> AppLock.setBio(this, v) }
+            c.addView(bs)
+        } else text(c, "La huella digital no está disponible (necesita Android 10 o más y una huella registrada en el teléfono).", 11f, false, grey)
+        c.addView(btn("Cambiar contraseña", false) {
+            pwDialog("Cambiar contraseña", listOf("Contraseña actual", "Nueva contraseña (mínimo 4)", "Repite la nueva"), "Cambiar") { v ->
+                if (!AppLock.check(this, v[0])) toast("La contraseña actual no es correcta.")
+                else if (v[1].length < 4) toast("La nueva contraseña es muy corta.")
+                else if (v[1] != v[2]) toast("Las contraseñas nuevas no coinciden.")
+                else { AppLock.set(this, v[1]); toast("Contraseña cambiada.") }
+            }
+        })
+        c.addView(btn("Bloquear ahora", false) { if (lockView == null) showLock(false) {} })
+        c.addView(btn("Quitar el bloqueo", false) {
+            pwDialog("Quitar el bloqueo", listOf("Contraseña actual"), "Quitar") { v ->
+                if (AppLock.check(this, v[0])) { AppLock.remove(this); toast("Bloqueo quitado."); recreateSettings() }
+                else toast("Contraseña incorrecta.")
+            }
+        })
+        text(c, "Si olvidas la contraseña, la única salida es borrar los datos de la app en Ajustes de Android (se pierde la configuración de la app; las reglas del A12 siguen aplicadas).", 11f, false, grey)
+    }
+
+    private fun recreateSettings() { recreate() }
+
     private fun vcmp(a: String, b: String): Int {
         val x = a.split(".").map { it.toIntOrNull() ?: 0 }
         val y = b.split(".").map { it.toIntOrNull() ?: 0 }
@@ -2112,6 +2262,7 @@ class MainActivity : Activity() {
     private fun buildSettings() {
         buildRemoteCard()
         buildUpdateCard()
+        buildLockCard()
         val c1 = card()
         text(c1, "Límite de velocidad global", 16f, true)
         text(c1, "Se aplica a cada aparato que no tenga su propio límite, en subida y en bajada.", 12f, false, grey)
