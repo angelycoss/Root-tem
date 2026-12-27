@@ -268,9 +268,15 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
 
     fun devices(): LinkedHashMap<String, Dev> {
         val m = LinkedHashMap<String, Dev>()
+        var dupes = false
         for (line in s("macs", "").split("\n")) {
             if (line.isBlank()) continue
             val a = line.split("|")
+            val raw = a.getOrElse(0) { "" }
+            // Normaliza la MAC (minúsculas, guiones -> dos puntos) para que una
+            // línea antigua guardada con otro formato no cree un aparato duplicado.
+            val mac = Mac.norm(raw) ?: raw.trim().lowercase().replace('-', ':')
+            if (mac.isEmpty()) continue
             val d = Dev(
                 a.getOrElse(1) { "" },
                 a.getOrElse(2) { "0" }.toIntOrNull() ?: 0,
@@ -285,8 +291,17 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
             d.domains = a.getOrElse(10) { "" }
             d.vpnMode = a.getOrElse(11) { "1" }.toIntOrNull() ?: 1
             d.icon = a.getOrElse(12) { "0" }.toIntOrNull() ?: 0
-            m[a[0]] = d
+            val prev = m[mac]
+            if (prev != null) {
+                dupes = true
+                // Ya había una línea con esta misma MAC (normalizada): se
+                // combinan en una sola, sin perder un nombre que tuviera la
+                // anterior y la nueva dejara en blanco.
+                if (d.name.isEmpty() && prev.name.isNotEmpty()) d.name = prev.name
+            }
+            m[mac] = d
         }
+        if (dupes) saveDevices(m) // limpia de una vez las líneas repetidas en el archivo
         return m
     }
 
