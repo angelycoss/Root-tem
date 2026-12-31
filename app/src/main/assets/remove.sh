@@ -26,6 +26,15 @@ for T in iptables ip6tables; do
   $T -F HSFILTER 2>/dev/null; $T -X HSFILTER 2>/dev/null
 done
 for c in HSDNS HSDNSQ HSVPN HSBLK HSRATE HSSLOW HSACC HSDOM HSVPNA HSIN; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
+while iptables -D INPUT -j HSMOB 2>/dev/null; do :; done
+iptables -F HSMOB 2>/dev/null; iptables -X HSMOB 2>/dev/null
+while iptables -D OUTPUT -j HSLOCK 2>/dev/null; do :; done
+while iptables -D FORWARD -j HSLOCK 2>/dev/null; do :; done
+iptables -F HSLOCK 2>/dev/null; iptables -X HSLOCK 2>/dev/null
+rm -f /data/adb/roottem/wifinets.conf /data/adb/roottem/lockdown.conf /data/adb/roottem/lockdown.ips
+rm -f /data/adb/roottem/sigcycle.conf /data/adb/roottem/sigcycle.state /data/adb/roottem/wifi.state
+rm -f /data/adb/roottem/smartover.conf /data/adb/roottem/smartlive.conf /data/adb/roottem/smartprev.db
+svc data enable 2>/dev/null
 iptables -t nat -F HSDNSNAT 2>/dev/null; iptables -t nat -X HSDNSNAT 2>/dev/null
 ip rule show | grep -q "^5000:" && ip rule del pref 5000 2>/dev/null
 ip rule show | grep -q "^4999:" && ip rule del pref 4999 2>/dev/null

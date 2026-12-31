@@ -331,6 +331,68 @@ object Remote {
         return true
     }
 
+    /**
+     * Reconexion automatica del administrador: usa el codigo ya guardado (no hace falta
+     * volver a escanear el QR ni escribirlo). Primero reintenta en la ultima IP conocida;
+     * si no responde, busca el host en la misma subred (prueba el puerto en paralelo y
+     * solo intenta el saludo cifrado en las IP que respondieron). Esto es lo que mantiene
+     * la administracion persistente cuando el host cambia de IP o de puerta de enlace.
+     */
+    @Volatile private var scanning = false
+    fun autoReconnect(): Boolean {
+        if (!admin || scanning) return false
+        val code = sp.getString("secret", "") ?: ""
+        val name = sp.getString("name", "") ?: android.os.Build.MODEL
+        if (code.isEmpty()) return false
+        scanning = true
+        try {
+            val ip0 = hostIp()
+            if (ip0.isNotEmpty() && tryHello(ip0, code, name)) return true
+            for (ip in subnetCandidates(ip0)) if (tryHello(ip, code, name)) return true
+            return false
+        } finally { scanning = false }
+    }
+
+    private fun tryHello(ip: String, code: String, name: String): Boolean {
+        sp.edit().putString("ip", ip).putString("secret", code).apply()
+        val a = JSONObject(); a.put("name", name); a.put("sid", "")
+        val r = callNow("hello", a, 2500)
+        if (r.optBoolean("ok")) {
+            sp.edit().putString("sid", r.optString("sid")).apply()
+            ended = false; online = true
+            return true
+        }
+        return false
+    }
+
+    private fun portOpen(ip: String, timeoutMs: Int = 200): Boolean = try {
+        val s = java.net.Socket()
+        s.connect(java.net.InetSocketAddress(ip, HostCfg.PORT), timeoutMs)
+        s.close(); true
+    } catch (e: Exception) { false }
+
+    private fun subnetCandidates(prefer: String): List<String> {
+        var base = ""
+        try {
+            for (n in NetworkInterface.getNetworkInterfaces()) {
+                if (!n.isUp || n.isLoopback) continue
+                for (a in n.inetAddresses) if (a is java.net.Inet4Address && !a.isLoopbackAddress) { base = a.hostAddress ?: ""; if (base.isNotEmpty()) break }
+                if (base.isNotEmpty()) break
+            }
+        } catch (e: Exception) { }
+        val parts = base.split(".")
+        if (parts.size != 4) return emptyList()
+        val prefix = parts[0] + "." + parts[1] + "." + parts[2] + "."
+        val all = (1..254).map { prefix + it }.filter { it != prefer }
+        // prueba el puerto en paralelo (rapido) y solo intenta el saludo cifrado en los que respondieron
+        val open = java.util.Collections.synchronizedList(ArrayList<String>())
+        val pool = Executors.newFixedThreadPool(32)
+        val futs = all.map { ip -> pool.submit { if (portOpen(ip)) open.add(ip) } }
+        futs.forEach { try { it.get(3, java.util.concurrent.TimeUnit.SECONDS) } catch (e: Exception) { } }
+        pool.shutdownNow()
+        return open.toList()
+    }
+
     fun push(sets: Map<String, Any>, dels: List<String>) {
         if (!admin) return
         pushEx.execute {

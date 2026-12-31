@@ -20,7 +20,7 @@ script permanente en `/data/adb/service.d/hotspot-filter.sh`.
 - `app/src/main/java/com/claude/roottem/Core.kt`: preferencias, validación de MAC, ejecución con `su`, generador de script.
 - `app/src/main/java/com/claude/roottem/MainActivity.kt`: interfaz (vistas por código, sin XML).
 - `app/src/main/assets/`: `hotspot-filter.sh` (servicio permanente que se instala en /data/adb/service.d; lee la configuración de /data/adb/roottem) y scripts auxiliares (`apply.sh`, `remove.sh`, `status.sh`, `state.sh`, `reset.sh`, `show.sh`, `vpnif.sh`, `vpncheck.sh`, `kick.sh`, `maxclients.sh`, `names.sh`, `traffic.sh`). `Daemon.kt` es un proxy DNS que corre como root con `app_process` (puerto 5354) y cuenta bytes por dominio en la cadena HSDOM; `Widgets.kt` tiene el medidor (SpeedGraph) y los iconos (DevIcon).
-- Cadenas iptables: HSFILTER (lista blanca), HSRATE (velocidad), HSACC (contadores de uso), HSBLK (cortados por cuota), HSDNS (dominios, string match), HSVPN (kill switch), HSDOM (tráfico por dominio), HSSLOW (dominios lentos), HSVPNA (aceptar reenvío por VPN); nat: HSDNSNAT.
+- Cadenas iptables: HSFILTER (lista blanca), HSRATE (velocidad, con velocidad inteligente integrada vía `liverate`/`smartover.conf`/`smartlive.conf`), HSACC (contadores de uso), HSBLK (cortados por cuota), HSDNS (dominios, string match), HSVPN (kill switch), HSDOM (tráfico por dominio), HSSLOW (dominios lentos), HSVPNA (aceptar reenvío por VPN), HSMOB (límite de bajada de datos móviles propios), HSLOCK ("uso de datos": bloqueo de datos móviles con prioridad total); nat: HSDNSNAT.
 
 ## Historial
 - 0.0.1: primera versión. Lista blanca (añadir, eliminar, desde conectados), límite KB/s por aparato, estado, aplicar, ver reglas, quitar todo, arranque automático.
@@ -40,4 +40,29 @@ script permanente en `/data/adb/service.d/hotspot-filter.sh`.
   usarla como clave; si dos líneas antiguas representaban el mismo aparato con
   otro formato, se combinan en una sola (conservando el nombre si una de las
   dos lo tenía) y se reescribe el archivo limpio la primera vez que se lee.
+- 0.0.14:
+  - Base de "Conexión persistente" (sin pantalla propia todavía, pendiente para la próxima
+    versión): `WNet` (redes Wi-Fi guardadas, hasta 50, con prioridad 1/2/3 y una "decisiva"),
+    `net_manager()` en el script (reconecta Wi-Fi con `cmd wifi connect-network`, respaldo por
+    datos móviles con tipo de red configurable, ciclo de encendido/apagado de la señal móvil
+    manual o automático para problemas de conexión en Cuba, límite de bajada de datos móviles
+    propios con `HSMOB`, y bloqueo "uso de datos" con prioridad total sobre todo lo demás con
+    `HSLOCK`). Todo esto solo tiene efecto si en el futuro se añade la pantalla que lo activa.
+  - Velocidad inteligente (pestaña Ajustes): reparte una bolsa total de KB/s entre los aparatos
+    conectados (menos aparatos, más velocidad cada uno); a un aparato inactivo le reserva una
+    velocidad más alta hasta que empieza a consumir de forma sostenida. Un cambio manual de la
+    velocidad de un aparato mientras está activa manda sobre el cálculo automático para ese
+    aparato, y se pierde (vuelve a la velocidad de antes de activarla) al apagar la opción.
+    Cálculo cada 8 s en el script (`smart_speed()`, `smartover.conf`, `smartlive.conf`).
+  - Administración persistente: el teléfono administrador se reconecta solo con el código que
+    ya tiene guardado, sin volver a escanear el QR, también si el host cambió de IP (prueba la
+    última IP conocida y, si no responde, escanea su propia subred en el puerto 8787) o si el
+    host pulsó "Terminar sesión". La única forma de quitarle el acceso de verdad es que el host
+    genere un "Nuevo código" (`Remote.autoReconnect`, aviso en ambas pantallas de Ajustes).
+  - Arreglo (en principio) de la lista blanca y las tarjetas de Ajustes repitiéndose en el
+    teléfono administrador: `startUi()` ya no puede ejecutarse dos veces sobre la misma
+    pantalla (p. ej. por una huella digital que confirma dos veces), y la huella ya no puede
+    disparar dos confirmaciones a la vez. No se ha podido reproducir el fallo original para
+    confirmar del todo la causa; si sigue pasando, decir en qué momento ocurre (al cambiar de
+    pestaña, al reconectar el admin, al desbloquear con huella...).
 

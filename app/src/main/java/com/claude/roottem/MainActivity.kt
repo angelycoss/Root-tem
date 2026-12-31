@@ -121,6 +121,9 @@ class MainActivity : Activity() {
             if (cur == 6 && ::hostBox.isInitialized) renderHost()
             updateModeTag()
             netCheck()
+            if (Remote.admin && !Remote.online) thread {
+                if (Remote.autoReconnect()) runOnUiThread { toast("Se recuperó la conexión con el host."); updateModeTag() }
+            }
             h.postDelayed(this, 6000)
         }
     }
@@ -269,17 +272,22 @@ class MainActivity : Activity() {
         }
         box.addView(btn("Desbloquear", true) { tryPw() })
         e.setOnEditorActionListener { _, _, _ -> tryPw(); true }
+        var bioBusy = false
         fun bio() {
             if (android.os.Build.VERSION.SDK_INT < 29) return
+            if (bioBusy) return
+            bioBusy = true
             try {
                 val bp = android.hardware.biometrics.BiometricPrompt.Builder(this)
                     .setTitle("Desbloquear Root-tem")
                     .setNegativeButton("Usar contraseña", mainExecutor, android.content.DialogInterface.OnClickListener { _, _ -> })
                     .build()
                 bp.authenticate(android.os.CancellationSignal(), mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(r: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) { done() }
+                    override fun onAuthenticationSucceeded(r: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) { if (lockView != null) done() }
+                    override fun onAuthenticationError(code: Int, m: CharSequence?) { bioBusy = false }
                 })
             } catch (ex: Exception) {
+                bioBusy = false
                 msg.text = "No se pudo usar la huella: usa la contraseña."
             }
         }
@@ -299,7 +307,8 @@ class MainActivity : Activity() {
             tv.setPadding(dp(24), dp(80), dp(24), 0)
             setContentView(tv)
             thread {
-                val ok = Remote.loadPrefs()
+                var ok = Remote.loadPrefs()
+                if (!ok) { Remote.autoReconnect(); ok = Remote.loadPrefs() }
                 runOnUiThread { if (ok) startUi() else showConnectError() }
             }
         } else startUi()
@@ -310,8 +319,15 @@ class MainActivity : Activity() {
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(dp(24), dp(60), dp(24), dp(24))
         text(box, "Modo admin", 22f, true, Color.parseColor("#1565C0"))
-        text(box, "No se pudo conectar con el host " + Remote.hostIp() + ". Comprueba que este teléfono esté en la misma red (el hotspot del A12 u otra) y que el modo host esté activo.", 14f).setPadding(0, dp(10), 0, dp(10))
-        box.addView(btn("Reintentar", true) { recreate() })
+        text(box, "No se pudo conectar con el host " + Remote.hostIp() + ". Comprueba que este teléfono esté en la misma red (el hotspot del A12 u otra) y que el modo host esté activo. Root-tem seguirá intentando reconectar solo, usando el código que ya tienes guardado (no hace falta volver a emparejar).", 14f).setPadding(0, dp(10), 0, dp(10))
+        box.addView(btn("Reintentar ahora", true) {
+            toast("Buscando el host...")
+            thread {
+                Remote.autoReconnect()
+                val ok = Remote.loadPrefs()
+                runOnUiThread { recreate() }
+            }
+        })
         box.addView(btn("Cerrar sesión de administración", false) {
             thread {
                 val ok = Remote.close()
@@ -327,7 +343,15 @@ class MainActivity : Activity() {
         setContentView(box)
     }
 
+    private var uiStarted = false
+
     private fun startUi() {
+        // Defensa contra una doble llamada (p. ej. una huella digital que se confirma dos
+        // veces, o una recarga de prefs del host que termina después de otra): sin esto se
+        // duplicaban la lista blanca y las tarjetas de Ajustes porque buildX() se ejecutaba
+        // dos veces sobre el mismo "content".
+        if (uiStarted) { show(cur); return }
+        uiStarted = true
         st = if (Remote.admin) Store(this, Remote.prefs) else Store(this)
         if (!st.profInit) {
             val l = st.profiles()
@@ -1288,6 +1312,10 @@ class MainActivity : Activity() {
                     val m = st.devices()
                     val old = m[mac] ?: d0
                     old.name = e2.text.toString().trim()
+                    if (st.smartSpeed && rate != old.rateKb) {
+                        val ov = st.smartOverrides(); ov.add(mac); st.saveSmartOverrides(ov)
+                        toast("Velocidad fijada a mano: manda sobre la velocidad inteligente mientras esté activa, y se perderá al apagarla.")
+                    }
                     old.rateKb = rate
                     old.vpnMode = when (vsp.selectedItemPosition) { 1 -> 0; 2 -> 2; else -> 1 }
                     old.icon = iconSel
@@ -2075,6 +2103,7 @@ class MainActivity : Activity() {
             text(c, "Modo admin", 16f, true, blue)
             text(c, "Estás administrando el host " + Remote.hostIp() + (if (Remote.online) " (conectado)." else " (sin conexión ahora)."), 13f)
             text(c, "Todo lo que cambies aquí se aplica en el Galaxy A12. Este teléfono no necesita root. La sesión NO se cierra sola: seguirá abierta aunque cierres la app o se corte la red, hasta que pulses el botón de abajo (o la termine el host).", 12f, false, grey).setPadding(0, dp(6), 0, 0)
+            text(c, "Administración persistente: este teléfono vuelve a conectarse solo (misma red), aunque el host cambie de IP o reinicie, usando el código que ya quedó guardado; no hace falta volver a escanear el QR. Si el host pulsa \"Cerrar sesión\", este teléfono se reconectará solo igualmente: para quitarle de verdad el acceso, el host debe generar un \"Nuevo código\" en su Ajustes.", 11f, false, orange).setPadding(0, dp(4), 0, 0)
             c.addView(btn("Cerrar sesión de administración", true) {
                 AlertDialog.Builder(this).setTitle("Cerrar la sesión de administración")
                     .setMessage("Se terminará la sesión en el host y este teléfono volverá a su modo normal.")
@@ -2327,7 +2356,8 @@ class MainActivity : Activity() {
             renderHost()
             updateModeTag()
         })
-        hostBox.addView(btn("Nuevo código (cierra la sesión)", false) {
+        text(hostBox, "El administrador se reconecta solo con el código actual, aunque termines su sesión o este teléfono cambie de IP. Para quitarle el acceso de verdad, genera un código nuevo.", 11f, false, orange).setPadding(0, dp(6), 0, 0)
+        hostBox.addView(btn("Nuevo código (quita el acceso y cierra la sesión)", false) {
             HostCfg.newSecret(this)
             renderHost()
             updateModeTag()
@@ -2369,6 +2399,24 @@ class MainActivity : Activity() {
         buildUpdateCard()
         buildLockCard()
         buildPortalCard()
+        val csm = card()
+        text(csm, "Velocidad inteligente", 16f, true)
+        text(csm, "Reparte sola una bolsa total de velocidad entre los aparatos conectados: con pocos aparatos da más a cada uno, con muchos da menos. A un aparato que lleva un rato sin usar internet le reserva una velocidad más alta por si la necesita; en cuanto empieza a consumir de forma sostenida, pasa a recibir la parte justa que le toca. Se recalcula cada pocos segundos.", 12f, false, grey)
+        text(csm, "Si cambias a mano la velocidad de un aparato mientras esto está activo, ese cambio manda sobre el cálculo automático para ese aparato. Al apagar la velocidad inteligente, TODOS los aparatos (incluidos los que tocaste a mano) vuelven a la velocidad que tenían antes de activarla.", 11f, false, orange)
+        sw(csm, "Activar velocidad inteligente", st.smartSpeed) {
+            if (it) { st.smartOn(); toast("Activada. Se guardó la velocidad actual de cada aparato para poder restaurarla.") }
+            else { st.smartOff(); toast("Apagada. Se restauró la velocidad de cada aparato."); renderDevices() }
+            markDirty()
+        }
+        text(csm, "Bolsa total de velocidad (KB/s)", 12f, false, grey)
+        val smEdit = edit(csm, st.smartPoolKb.toString(), "2500", true)
+        csm.addView(btn("Guardar bolsa total", false) {
+            val v = smEdit.text.toString().trim().toIntOrNull()
+            if (v == null || v < 50 || v > 100000) toast("Velocidad no válida (50 a 100000 KB/s)")
+            else { st.smartPoolKb = v; markDirty(); toast("Guardado. Toca \"Aplicar cambios\".") }
+        })
+        text(csm, "Ejemplo: 2500 KB/s = 2.5 MB/s. El A12 como repetidor da unos 1900 a 3100 KB/s en total, así que no pongas una bolsa mayor que eso.", 11f, false, grey)
+
         val c1 = card()
         text(c1, "Límite de velocidad global", 16f, true)
         text(c1, "Se aplica a cada aparato que no tenga su propio límite, en subida y en bajada.", 12f, false, grey)

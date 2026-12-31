@@ -18,6 +18,16 @@ class Dev(var name: String, var rateKb: Int, var quotaMb: Int) {
     var icon = 0               // 0 móvil, 1 tablet, 2 TV, 3 PC, 4 otro
 }
 
+/**
+ * Red WiFi guardada para la conexión persistente. sec: 0 abierta, 1 WPA/WPA2, 2 WPA3.
+ * tier: 1 Principal, 2 Secundaria, 3 Respaldo. decisive: solo una puede serlo; si está
+ * a la vista, el A12 vuelve siempre a ella, aunque haya otra de prioridad igual o mayor.
+ */
+class WNet(var ssid: String, var pass: String, var sec: Int) {
+    var tier = 1
+    var decisive = false
+}
+
 /** Perfil de dominios (una red social, un juego...). Velocidad 0 = sin límite / usa la del perfil. */
 class Prof(var name: String, var enabled: Boolean, var rateKb: Int) {
     var open: Boolean = false
@@ -187,6 +197,126 @@ class Store(ctx: Context, prefs: android.content.SharedPreferences? = null) {
     var portalOn: Boolean
         get() = b("portalOn", true)
         set(v) = putB("portalOn", v)
+
+    // ---------- velocidad inteligente ----------
+    var smartSpeed: Boolean
+        get() = b("smartOn", false)
+        set(v) = putB("smartOn", v)
+    var smartPoolKb: Int
+        get() = p.getInt("smartPool", 2500)
+        set(v) = p.edit().putInt("smartPool", v.coerceIn(50, 100000)).apply()
+    // snapshot "mac=rate" tomado al activar la velocidad inteligente, para restaurar al apagarla
+    fun smartBaseline(): HashMap<String, Int> {
+        val m = HashMap<String, Int>()
+        for (line in s("smartBaseline", "").split("\n")) {
+            if (line.isBlank()) continue
+            val a = line.split("=")
+            val mac = Mac.norm(a.getOrElse(0) { "" }) ?: continue
+            m[mac] = a.getOrElse(1) { "0" }.toIntOrNull() ?: 0
+        }
+        return m
+    }
+    fun saveSmartBaseline(m: Map<String, Int>) { put("smartBaseline", m.entries.joinToString("\n") { it.key + "=" + it.value }) }
+    // MAC cuya velocidad el usuario cambió a mano MIENTRAS la velocidad inteligente estaba activa: manda sobre el cálculo automático
+    fun smartOverrides(): LinkedHashSet<String> {
+        val st = LinkedHashSet<String>()
+        for (line in s("smartOverrides", "").split("\n")) { val m = Mac.norm(line); if (m != null) st.add(m) }
+        return st
+    }
+    fun saveSmartOverrides(st: Set<String>) { put("smartOverrides", st.joinToString("\n")) }
+
+    /** Activa la velocidad inteligente: guarda la velocidad actual de cada aparato como punto de partida. */
+    fun smartOn() {
+        val m = devices()
+        saveSmartBaseline(m.mapValues { it.value.rateKb })
+        saveSmartOverrides(emptySet())
+        smartSpeed = true
+    }
+    /** La apaga: restaura en cada aparato la velocidad que tenía antes de activarla (se pierden los ajustes manuales hechos mientras estaba activa). */
+    fun smartOff() {
+        val base = smartBaseline()
+        val m = devices()
+        for ((mac, r) in base) m[mac]?.rateKb = r
+        saveDevices(m)
+        smartSpeed = false
+        saveSmartOverrides(emptySet())
+        put("smartBaseline", "")
+    }
+
+    // ---------- Conexión persistente ----------
+
+    var persistentWifi: Boolean
+        get() = b("pwifiOn", false)
+        set(v) = putB("pwifiOn", v)
+
+    fun wifiNets(): ArrayList<WNet> {
+        val r = ArrayList<WNet>()
+        for (line in s("wifinets", "").split("\n")) {
+            if (line.isBlank()) continue
+            val a = line.split("|")
+            if (a.size < 2) continue
+            val w = WNet(a[0], a.getOrElse(1) { "" }, a.getOrElse(2) { "1" }.toIntOrNull() ?: 1)
+            w.tier = a.getOrElse(3) { "1" }.toIntOrNull() ?: 1
+            w.decisive = a.getOrElse(4) { "0" } == "1"
+            r.add(w)
+        }
+        return r
+    }
+
+    fun saveWifiNets(l: List<WNet>) {
+        // Solo puede haber una red "decisiva"; si marcan varias, se queda la última.
+        var dec = -1
+        for (i in l.indices) if (l[i].decisive) dec = i
+        for (i in l.indices) l[i].decisive = (i == dec)
+        put("wifinets", l.take(50).joinToString("\n") {
+            it.ssid.replace("|", "/").replace("\n", " ") + "|" + it.pass.replace("|", "/") + "|" + it.sec + "|" + it.tier + "|" + (if (it.decisive) 1 else 0)
+        })
+    }
+
+    var mobileFallback: Boolean
+        get() = b("mobFallback", false)
+        set(v) = putB("mobFallback", v)
+
+    // "auto", "2g", "3g", "4g"
+    var mobileFallbackMode: String
+        get() = s("mobMode", "auto")
+        set(v) = put("mobMode", v)
+
+    // 0 = apagado, 1 = manual (botón en la app), 2 = automático (solo con datos y sin wifi)
+    var signalCycleMode: Int
+        get() = p.getInt("sigMode", 0)
+        set(v) = p.edit().putInt("sigMode", v).apply()
+
+    var signalCycleSec: Int
+        get() = p.getInt("sigSec", 3)
+        set(v) = p.edit().putInt("sigSec", v.coerceIn(1, 300)).apply()
+
+    // Interruptor en vivo del modo manual (lo cambia el botón "Activar/Detener" de la app)
+    var signalCycleManualOn: Boolean
+        get() = b("sigManualOn", false)
+        set(v) = putB("sigManualOn", v)
+
+    // Límite de bajada de los datos móviles del propio A12, en KB/s (0 = sin límite)
+    var mobileDownKb: Int
+        get() = p.getInt("mobDownKb", 0)
+        set(v) = p.edit().putInt("mobDownKb", v.coerceIn(0, 100000)).apply()
+
+    // "Uso de datos": candado que solo permite ciertos dominios por datos móviles
+    var dataLockdown: Boolean
+        get() = b("lockdownOn", false)
+        set(v) = putB("lockdownOn", v)
+
+    var lockdownRateKb: Int
+        get() = p.getInt("lockdownRateKb", 300)
+        set(v) = p.edit().putInt("lockdownRateKb", v.coerceIn(0, 100000)).apply()
+
+    fun lockdownDomains(): LinkedHashSet<String> {
+        val r = LinkedHashSet<String>()
+        for (l in s("lockdownDomains", "").split("\n")) if (l.isNotBlank()) r.add(l.trim())
+        return r
+    }
+
+    fun saveLockdownDomains(d: Collection<String>) = put("lockdownDomains", d.joinToString("\n"))
 
     var profInit: Boolean
         get() = b("profInit", false)
@@ -436,8 +566,26 @@ object ConfGen {
                 "SCHED_END=" + st.schedEnd + "\n" +
                 "SCHED_DAYS=" + st.schedDays + "\n" +
                 "AGH_AUTO=" + (if (st.aghAuto) 1 else 0) + "\n" +
-                "AGH_DIR='" + st.aghDir + "'\n"
+                "AGH_DIR='" + st.aghDir + "'\n" +
+                "PWIFI_ON=" + (if (st.persistentWifi) 1 else 0) + "\n" +
+                "MOB_FALLBACK=" + (if (st.mobileFallback) 1 else 0) + "\n" +
+                "MOB_MODE='" + st.mobileFallbackMode + "'\n" +
+                "SIG_MODE=" + st.signalCycleMode + "\n" +
+                "SIG_SEC=" + st.signalCycleSec + "\n" +
+                "MOB_DOWN_KB=" + st.mobileDownKb + "\n" +
+                "LOCKDOWN_ON=" + (if (st.dataLockdown) 1 else 0) + "\n" +
+                "LOCKDOWN_RATE=" + st.lockdownRateKb + "\n" +
+                "SMART_ON=" + (if (st.smartSpeed) 1 else 0) + "\n" +
+                "SMART_POOL_KB=" + st.smartPoolKb + "\n"
         )
+        File(dir, "smartover.conf").writeText(st.smartOverrides().joinToString("") { it + "\n" })
+        File(dir, "sigcycle.conf").writeText(if (st.signalCycleManualOn) "1" else "0")
+        File(dir, "wifinets.conf").writeText(
+            st.wifiNets().joinToString("") {
+                it.ssid.replace("\n", " ") + "\t" + it.pass + "\t" + it.sec + "\t" + it.tier + "\t" + (if (it.decisive) 1 else 0) + "\n"
+            }
+        )
+        File(dir, "lockdown.conf").writeText(st.lockdownDomains().joinToString("") { it + "\n" })
         File(dir, "devices.conf").writeText(
             st.devices().entries.joinToString("") {
                 val v = it.value

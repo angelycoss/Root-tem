@@ -12,6 +12,8 @@ load() {
   DNS_BLOCK=1; BLOCK_DOT=0; REDIR_DNS=0; REDIR_PORT=5353; AGH_AUTO=0; AGH_DIR=""
   SCHED_ON=0; SCHED_START=480; SCHED_END=1320; SCHED_DAYS=127; STRICT=0
   TRAFFIC_LOG=0; TRAF_PORT=5354; TRAF_UP=1.1.1.1; ALLOW_RATE=0; PORTAL=1; BLOCK_QUIC=0; SNI_BLOCK=1
+  PWIFI_ON=0; MOB_FALLBACK=0; MOB_MODE=auto; SIG_MODE=0; SIG_SEC=3; MOB_DOWN_KB=0
+  LOCKDOWN_ON=0; LOCKDOWN_RATE=300; SMART_ON=0; SMART_POOL_KB=2500
   [ -f "$D/settings.conf" ] && . "$D/settings.conf"
 }
 # aritmetica de 64 bits (el shell del telefono usa 32 bits y desborda a los 2 GB)
@@ -162,6 +164,7 @@ resolve_all() {
   resolve_list allow.conf allow.ips 300
   resolve_list bypass.conf bypass.ips 150
   resolve_list slowd.conf slow.ips 500
+  resolve_list lockdown.conf lockdown.ips 300
 }
 
 # ---- nombres de los aparatos (nombre DHCP, el mismo del Mobile Hotspot) ----
@@ -235,6 +238,11 @@ arate() {
   case "$r" in ''|*[!0-9]*) r=${ALLOW_RATE:-0};; esac
   case "$r" in ''|*[!0-9]*) r=0;; esac
   echo "$r"
+}
+liverate() { # $1 = mac -> velocidad calculada por la velocidad inteligente, vacio si no aplica
+  [ "$SMART_ON" = "1" ] || return
+  grep -qxi "$1" "$D/smartover.conf" 2>/dev/null && return
+  grep -im1 "^$1 " "$D/smartlive.conf" 2>/dev/null | awk '{print $2}'
 }
 # regla hashlimit de dominios permitidos: $1=cadena $2=nombre $3=modo $4=KB/s, resto = criterio
 alim() {
@@ -338,6 +346,7 @@ build_rate() {
     n=$((n+1))
     iptables -A HSACC -i "$IF" -s "$ip" -j RETURN
     iptables -A HSACC -o "$IF" -d "$ip" -j RETURN
+    LR=$(liverate "$M"); case "$LR" in ''|*[!0-9]*) ;; *) R="$LR";; esac
     case "$R" in ''|0) continue;; esac
     iptables -A HSRATE -i "$IF" -s "$ip" -m hashlimit --hashlimit-name "hu$n" --hashlimit-mode srcip --hashlimit-above "${R}kb/s" --hashlimit-burst "${R}kb" -j DROP
     iptables -A HSRATE -o "$IF" -d "$ip" -m hashlimit --hashlimit-name "hd$n" --hashlimit-mode dstip --hashlimit-above "${R}kb/s" --hashlimit-burst "${R}kb" -j DROP
@@ -799,12 +808,198 @@ diag_loop() {
   done
 }
 
+
+# ---------- Conexión persistente (WiFi guardadas, datos móviles, uso de datos) ----------
+
+mob_iface() {
+  for i in $(ls /sys/class/net 2>/dev/null); do
+    case "$i" in ccmni*|rmnet_data*|rmnet[0-9]*|seth_*)
+      if ip -4 addr show "$i" 2>/dev/null | grep -q "inet "; then echo "$i"; return; fi;;
+    esac
+  done
+}
+
+wifi_ssid() {
+  wpa_cli -i wlan0 status 2>/dev/null | sed -n 's/^ssid=//p' | head -1
+}
+
+# Coincide la MAYUSCULA/minúscula tal cual: compara la última columna (ssid) de
+# cada línea de `wpa_cli scan_results` con el nombre dado.
+scan_has() {
+  echo "$SCAN_CACHE" | awk -F'\t' -v s="$1" 'NF>=5 { out=$5; for(i=6;i<=NF;i++) out=out"\t"$i; if (out==s) { print "y"; exit } }'
+}
+
+wifi_connect() {
+  SSIDQ="$1"; PASSQ="$2"; SECQ="$3"
+  case "$SECQ" in
+    0) cmd wifi connect-network "$SSIDQ" open >/dev/null 2>&1 ;;
+    2) cmd wifi connect-network "$SSIDQ" wpa3 "$PASSQ" >/dev/null 2>&1 ;;
+    *) cmd wifi connect-network "$SSIDQ" wpa2 "$PASSQ" >/dev/null 2>&1 ;;
+  esac
+}
+
+# Mapa aproximado de "preferred_network_mode" (varía según fabricante/baseband;
+# no funciona en todos los teléfonos). 1=solo 2G, 0=preferir 3G, 11=solo 4G, 9=automático.
+mob_mode_code() {
+  case "$1" in 2g) echo 1;; 3g) echo 0;; 4g) echo 11;; *) echo 9;; esac
+}
+
+# Interruptor de la señal móvil cada SIG_SEC segundos, para el problema de
+# conexión en Cuba. Se detiene solo si cambian los ajustes o si vuelve una WiFi.
+sig_cycle() {
+  while true; do
+    load
+    [ "$1" = "manual" ] && [ "$SIG_MODE" != "1" ] && return
+    [ "$1" = "manual" ] && [ "$(cat "$D/sigcycle.conf" 2>/dev/null)" != "1" ] && return
+    [ "$1" = "auto" ] && [ "$SIG_MODE" != "2" ] && return
+    [ "$1" = "auto" ] && ip -4 addr show wlan0 2>/dev/null | grep -q "inet " && return
+    svc data disable >/dev/null 2>&1
+    sleep "$SIG_SEC"
+    load
+    [ "$1" = "manual" ] && { [ "$SIG_MODE" != "1" ] || [ "$(cat "$D/sigcycle.conf" 2>/dev/null)" != "1" ]; } && { svc data enable >/dev/null 2>&1; return; }
+    [ "$1" = "auto" ] && [ "$SIG_MODE" != "2" ] && { svc data enable >/dev/null 2>&1; return; }
+    svc data enable >/dev/null 2>&1
+    sleep "$SIG_SEC"
+  done
+}
+
+build_mob() {
+  iptables -F HSMOB 2>/dev/null
+  MI=$(mob_iface)
+  [ -n "$MI" ] && [ "$MOB_DOWN_KB" -gt 0 ] 2>/dev/null && \
+    iptables -A HSMOB -i "$MI" -m hashlimit --hashlimit-name mobdown --hashlimit-mode dstip \
+      --hashlimit-above "${MOB_DOWN_KB}kb/s" --hashlimit-burst "${MOB_DOWN_KB}kb" -j DROP
+  iptables -C INPUT -j HSMOB 2>/dev/null || iptables -I INPUT 1 -j HSMOB 2>>"$LOG"
+}
+
+# "Uso de datos": con el candado puesto, solo los dominios de lockdown.conf
+# pueden usar datos móviles (con LOCKDOWN_RATE compartido); todo lo demás por
+# datos móviles se corta. Tiene prioridad total: va el primero de OUTPUT y FORWARD.
+build_lockdown() {
+  iptables -F HSLOCK 2>/dev/null
+  if [ "$LOCKDOWN_ON" = "1" ]; then
+    MI=$(mob_iface)
+    if [ -n "$MI" ]; then
+      if [ -s "$D/lockdown.ips" ]; then
+        while read dom ip; do
+          [ -z "$ip" ] && continue
+          if [ "$LOCKDOWN_RATE" -gt 0 ] 2>/dev/null; then
+            iptables -A HSLOCK -o "$MI" -d "$ip" -m hashlimit --hashlimit-name lkd --hashlimit-mode dstip --hashlimit-above "${LOCKDOWN_RATE}kb/s" --hashlimit-burst "${LOCKDOWN_RATE}kb" -j DROP
+            iptables -A HSLOCK -i "$MI" -s "$ip" -m hashlimit --hashlimit-name lku --hashlimit-mode srcip --hashlimit-above "${LOCKDOWN_RATE}kb/s" --hashlimit-burst "${LOCKDOWN_RATE}kb" -j DROP
+          fi
+          iptables -A HSLOCK -o "$MI" -d "$ip" -j RETURN
+          iptables -A HSLOCK -i "$MI" -s "$ip" -j RETURN
+        done < "$D/lockdown.ips"
+      fi
+      iptables -A HSLOCK -o "$MI" -j DROP
+      iptables -A HSLOCK -i "$MI" -j DROP
+    fi
+  fi
+  iptables -C OUTPUT -j HSLOCK 2>/dev/null || iptables -I OUTPUT 1 -j HSLOCK 2>>"$LOG"
+  iptables -C FORWARD -j HSLOCK 2>/dev/null || iptables -I FORWARD 1 -j HSLOCK 2>>"$LOG"
+}
+
+smart_speed() {
+  [ "$SMART_ON" = "1" ] || { : > "$D/smartlive.conf"; return; }
+  POOL=${SMART_POOL_KB:-2500}
+  OVER=$(cat "$D/smartover.conf" 2>/dev/null)
+  NOW=$(date +%s)
+  : > "$D/smartlive.conf.new"
+  MACS=""
+  for m in $(ip neigh show dev "$IF" 2>/dev/null | grep -v -e FAILED -e INCOMPLETE | grep -o 'lladdr [0-9a-fA-F:]*' | cut -d' ' -f2 | tr 'A-Z' 'a-z' | sort -u); do
+    grep -qi "^$m " "$D/devices.conf" 2>/dev/null || continue
+    echo "$OVER" | grep -qxi "$m" && continue
+    MACS="$MACS $m"
+  done
+  N=0; for m in $MACS; do N=$((N+1)); done
+  [ "$N" -eq 0 ] && { mv "$D/smartlive.conf.new" "$D/smartlive.conf"; return; }
+  BASE=$((POOL/N))
+  [ "$BASE" -lt 10 ] && BASE=10
+  ACTIVE=""; IDLE=""
+  for m in $MACS; do
+    ip=$(ipof "$m"); [ -z "$ip" ] && { IDLE="$IDLE $m"; continue; }
+    by=$(iptables -L HSACC -n -v -x 2>/dev/null | awk -v a="$ip" '($8==a||$9==a){s+=$2} END{print s+0}')
+    prev=$(grep -m1 "^$m " "$D/smartprev.db" 2>/dev/null | awk '{print $2}')
+    [ -z "$prev" ] && prev=0
+    delta=$((by-prev))
+    [ "$delta" -lt 0 ] && delta=0
+    echo "$m $by" >> "$D/smartprev.db.new"
+    # mas de ~2.5 KB/s sostenidos en el intervalo (8 s) cuenta como aparato activo
+    if [ "$delta" -gt 20000 ]; then ACTIVE="$ACTIVE $m"; else IDLE="$IDLE $m"; fi
+  done
+  NA=0; for m in $ACTIVE; do NA=$((NA+1)); done
+  if [ "$NA" -gt 0 ]; then ASHARE=$((POOL/NA)); else ASHARE=$BASE; fi
+  [ "$ASHARE" -lt 10 ] && ASHARE=10
+  IRATE=$((BASE*3)); [ "$IRATE" -gt "$POOL" ] && IRATE=$POOL
+  for m in $ACTIVE; do echo "$m $ASHARE" >> "$D/smartlive.conf.new"; done
+  for m in $IDLE; do echo "$m $IRATE" >> "$D/smartlive.conf.new"; done
+  mv "$D/smartlive.conf.new" "$D/smartlive.conf"
+  mv "$D/smartprev.db.new" "$D/smartprev.db" 2>/dev/null
+  build_rate
+}
+net_manager() {
+  [ "$NOW" = "now" ] || sleep 15
+  WCNT=0; PMOBK=""; PLOCK=""; PMODE=""
+  while true; do
+    load
+    iptables -N HSMOB 2>/dev/null
+    iptables -N HSLOCK 2>/dev/null
+    UP=ninguno; SSID=-
+    if ip -4 addr show wlan0 2>/dev/null | grep -q "inet "; then UP=wifi; SSID=$(wifi_ssid); [ -z "$SSID" ] && SSID=-; fi
+    [ "$UP" = "ninguno" ] && [ -n "$(mob_iface)" ] && UP=movil
+    DATAON=0
+    dumpsys telephony.registry 2>/dev/null | grep -qi "mDataConnectionState=2" && DATAON=1
+
+    if [ "$PWIFI_ON" = "1" ] && [ -s "$D/wifinets.conf" ]; then
+      WCNT=$((WCNT+1))
+      [ $((WCNT % 4)) -eq 1 ] && wpa_cli -i wlan0 scan >/dev/null 2>&1
+      SCAN_CACHE=$(wpa_cli -i wlan0 scan_results 2>/dev/null)
+      DSSID=""; DPASS=""; DSEC=1; DTIER=9; DECSSID=""; DECPASS=""; DECSEC=1
+      while IFS="$(printf '\t')" read -r nssid npass nsec ntier ndec; do
+        [ -z "$nssid" ] && continue
+        [ -z "$(scan_has "$nssid")" ] && continue
+        if [ "$ndec" = "1" ]; then DECSSID="$nssid"; DECPASS="$npass"; DECSEC="$nsec"; fi
+        if [ "$ntier" -lt "$DTIER" ] 2>/dev/null; then DSSID="$nssid"; DPASS="$npass"; DSEC="$nsec"; DTIER="$ntier"; fi
+      done < "$D/wifinets.conf"
+      if [ -n "$DECSSID" ]; then DSSID="$DECSSID"; DPASS="$DECPASS"; DSEC="$DECSEC"; fi
+      if [ -n "$DSSID" ] && [ "$DSSID" != "$SSID" ]; then
+        dlog V "Conexion persistente: cambiando el WiFi a \"$DSSID\"."
+        wifi_connect "$DSSID" "$DPASS" "$DSEC"
+      fi
+      if [ -z "$DSSID" ] && [ "$MOB_FALLBACK" = "1" ]; then
+        svc data enable >/dev/null 2>&1
+        MC=$(mob_mode_code "$MOB_MODE")
+        if [ "$MC" != "$PMODE" ]; then
+          settings put global preferred_network_mode "$MC" >/dev/null 2>&1
+          settings put global preferred_network_mode1 "$MC" >/dev/null 2>&1
+          PMODE="$MC"
+        fi
+      fi
+    fi
+
+    if [ "$SIG_MODE" = "1" ] && [ "$(cat "$D/sigcycle.conf" 2>/dev/null)" = "1" ]; then
+      sig_cycle manual
+    elif [ "$SIG_MODE" = "2" ] && [ "$UP" != "wifi" ]; then
+      sig_cycle auto
+    fi
+
+    [ "$MOB_DOWN_KB" != "$PMOBK" ] && { build_mob; PMOBK="$MOB_DOWN_KB"; }
+    SNOW=$(sig "$D/lockdown.ips" "$D/settings.conf")
+    [ "$SNOW" != "$PLOCK" ] && { build_lockdown; PLOCK="$SNOW"; }
+
+    smart_speed
+
+    echo "$(date +%s)|$UP|$SSID|$DATAON" > "$D/wifi.state"
+    sleep 8
+  done
+}
+
 cycle() {
   for T in $TS; do $T -N HSFILTER 2>/dev/null; done
   for c in $CH HSIN HSDNSQ; do iptables -N $c 2>/dev/null; done
   iptables -t nat -N HSDNSNAT 2>/dev/null
-  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips allowrate.conf bypass.conf bypass.ips slow.conf slowd.conf slow.ips sniblock.conf kick.db names.db seen.db netday.db; do touch "$D/$f"; done
-  S_ALLOW=$(sig "$D/allow.conf" "$D/bypass.conf" "$D/slowd.conf")
+  for f in usage.db ipmap blocked devices.conf domains.conf devdom.conf allow.conf allow.ips allowrate.conf bypass.conf bypass.ips slow.conf slowd.conf slow.ips sniblock.conf kick.db names.db seen.db netday.db wifinets.conf lockdown.conf lockdown.ips sigcycle.conf smartover.conf smartlive.conf smartprev.db; do touch "$D/$f"; done
+  S_ALLOW=$(sig "$D/allow.conf" "$D/bypass.conf" "$D/slowd.conf" "$D/lockdown.conf")
   if [ "$S_ALLOW" != "$P_ALLOW" ] || [ $((CNT % 30)) -eq 0 ]; then
     resolve_all >/dev/null 2>&1 &
     P_ALLOW="$S_ALLOW"
@@ -854,6 +1049,7 @@ main() {
   load
   probe
   diag_loop &
+  net_manager &
   while true; do
     load
     cycle
