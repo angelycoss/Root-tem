@@ -65,4 +65,10 @@ script permanente en `/data/adb/service.d/hotspot-filter.sh`.
     disparar dos confirmaciones a la vez. No se ha podido reproducir el fallo original para
     confirmar del todo la causa; si sigue pasando, decir en qué momento ocurre (al cambiar de
     pestaña, al reconectar el admin, al desbloquear con huella...).
+- 0.0.15: pantalla "Conexión" (antes el motor de 0.0.14 no tenía dónde activarse): Wi-Fi
+  guardadas (añadir/editar/eliminar, prioridad 1-3 y una decisiva), respaldo por datos
+  móviles con tipo de red, ciclo de la señal móvil (apagado/manual con botón de efecto
+  inmediato/automático) y segundos, velocidad de bajada de los datos móviles propios, y
+  "uso de datos" (bloqueo con prioridad total salvo la lista de dominios permitidos, con
+  velocidad compartida configurable).
 

@@ -118,7 +118,7 @@ class MainActivity : Activity() {
                 return
             }
             if (cur == 1 || cur == 0) loadState()
-            if (cur == 6 && ::hostBox.isInitialized) renderHost()
+            if (cur == 7 && ::hostBox.isInitialized) renderHost()
             updateModeTag()
             netCheck()
             if (Remote.admin && !Remote.online) thread {
@@ -417,7 +417,7 @@ class MainActivity : Activity() {
         hs.isHorizontalScrollBarEnabled = false
         hs.addView(tabRow)
         outer.addView(hs)
-        val names = listOf("Inicio", "Dispositivos", "Tráfico", "Perfiles", "Dominios", "VPN", "Ajustes")
+        val names = listOf("Inicio", "Dispositivos", "Tráfico", "Perfiles", "Dominios", "VPN", "Conexión", "Ajustes")
         for (i in names.indices) {
             val t = Button(this)
             t.text = names[i]
@@ -450,6 +450,7 @@ class MainActivity : Activity() {
         newPage(); buildProfiles()
         newPage(); buildDomains()
         newPage(); buildVpn()
+        newPage(); buildConexion()
         newPage(); buildSettings()
         show(0)
         watchNet()
@@ -519,6 +520,7 @@ class MainActivity : Activity() {
             3 -> renderProfiles()
             4 -> { renderDomains(); refreshStatus() }
             5 -> refreshStatus()
+            6 -> renderConexion()
         }
         refreshBanner()
     }
@@ -2392,6 +2394,164 @@ class MainActivity : Activity() {
             }
         }
         text(hostBox, "No compartas el código: quien lo tenga y esté en la misma red puede cambiar la configuración y ejecutar órdenes como root en este teléfono.", 11f, false, g).setPadding(0, dp(6), 0, 0)
+    }
+
+    // ---------- página: Conexión (conexión persistente) ----------
+
+    private lateinit var wnetBox: LinearLayout
+    private lateinit var lockBox: LinearLayout
+
+    private fun buildConexion() {
+        val c1 = card()
+        text(c1, "Wi-Fi guardadas (conexión persistente)", 16f, true)
+        text(c1, "Hasta 50 redes. El A12 se reconecta solo si se desconecta de la que esté usando. Prioridad: 1 = Principal, 2 = Secundaria, 3 = Respaldo (se prueban en ese orden, de menor a mayor número). Una sola red puede marcarse \"decisiva\": si está al alcance, gana siempre, aunque otra de más prioridad también lo esté.", 12f, false, grey)
+        sw(c1, "Activar conexión persistente", st.persistentWifi) { st.persistentWifi = it; markDirty() }
+        wnetBox = LinearLayout(this)
+        wnetBox.orientation = LinearLayout.VERTICAL
+        c1.addView(wnetBox)
+        c1.addView(btn("Añadir Wi-Fi", true) { wnetDialog(null) })
+        text(c1, "La reconexión usa la orden del sistema para cambiar de red (cmd wifi connect-network); en algunos teléfonos puede tardar unos segundos o no funcionar igual según el Android y la capa de Samsung.", 11f, false, grey)
+
+        val c2 = card()
+        text(c2, "Respaldo por datos móviles", 16f, true)
+        text(c2, "Si ninguna Wi-Fi guardada está al alcance, usa los datos móviles mientras tanto (y vuelve a la Wi-Fi en cuanto una esté disponible).", 12f, false, grey)
+        sw(c2, "Activar respaldo por datos móviles", st.mobileFallback) { st.mobileFallback = it; markDirty() }
+        val modes = listOf("auto", "2g", "3g", "4g")
+        val sp2 = Spinner(this)
+        sp2.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Automática", "Solo 2G", "Solo 3G", "Solo 4G"))
+        sp2.setSelection(modes.indexOf(st.mobileFallbackMode).coerceAtLeast(0))
+        sp2.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { st.mobileFallbackMode = modes[pos]; markDirty() }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        c2.addView(sp2)
+        text(c2, "Forzar el tipo de red es aproximado: depende del Android y puede no tener efecto en todos los teléfonos.", 11f, false, grey)
+        text(c2, "Velocidad de bajada del propio A12 por datos móviles (0 = sin límite)", 12f, false, grey)
+        val mobEdit = edit(c2, st.mobileDownKb.toString(), "0", true)
+        c2.addView(btn("Guardar velocidad de datos móviles", false) {
+            val v = mobEdit.text.toString().trim().toIntOrNull()
+            if (v == null || v < 0) toast("Velocidad no válida") else { st.mobileDownKb = v; markDirty(); toast("Guardado. Toca \"Aplicar cambios\".") }
+        })
+
+        val c3 = card()
+        text(c3, "Ciclo de la señal móvil (para problemas de conexión en Cuba)", 16f, true)
+        text(c3, "Apaga y enciende los datos móviles cada cierto tiempo. Manual: lo controlas tú con el botón de abajo, con efecto al momento. Automática: se activa sola siempre que el A12 esté usando datos móviles (sin Wi-Fi guardada al alcance).", 12f, false, grey)
+        val sigModes = listOf("Apagado", "Manual", "Automático")
+        val sp3 = Spinner(this)
+        sp3.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, sigModes)
+        sp3.setSelection(st.signalCycleMode.coerceIn(0, 2))
+        val manualBtn = btn("", true) {}
+        fun manualLabel() { manualBtn.text = if (st.signalCycleManualOn) "Detener ciclo (encendido ahora)" else "Iniciar ciclo ahora" }
+        manualLabel()
+        sp3.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                st.signalCycleMode = pos; markDirty()
+                manualBtn.visibility = if (pos == 1) View.VISIBLE else View.GONE
+            }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        c3.addView(sp3)
+        manualBtn.visibility = if (st.signalCycleMode == 1) View.VISIBLE else View.GONE
+        manualBtn.setOnClickListener {
+            st.signalCycleManualOn = !st.signalCycleManualOn
+            manualLabel()
+            thread { Root.run("mkdir -p /data/adb/roottem; echo '" + (if (st.signalCycleManualOn) 1 else 0) + "' > /data/adb/roottem/sigcycle.conf") }
+            toast(if (st.signalCycleManualOn) "Ciclo encendido (efecto inmediato, sin esperar a Aplicar cambios)." else "Ciclo detenido.")
+        }
+        c3.addView(manualBtn)
+        text(c3, "Segundos entre apagar y encender", 12f, false, grey)
+        val secEdit = edit(c3, st.signalCycleSec.toString(), "3", true)
+        c3.addView(btn("Guardar segundos", false) {
+            val v = secEdit.text.toString().trim().toIntOrNull()
+            if (v == null || v < 1 || v > 300) toast("Usa un número de 1 a 300") else { st.signalCycleSec = v; markDirty(); toast("Guardado. Toca \"Aplicar cambios\".") }
+        })
+
+        val c4 = card()
+        text(c4, "Uso de datos (bloqueo por datos móviles)", 16f, true)
+        text(c4, "Con esto activado, mientras el A12 use datos móviles SOLO se deja pasar tráfico hacia los dominios de la lista de abajo (para el propio A12 y para todos los aparatos del hotspot), cada uno con la misma velocidad máxima compartida. Todo lo demás se corta. Esta regla manda por encima de cualquier otra de la app mientras esté activa.", 12f, false, orange)
+        sw(c4, "Activar bloqueo de uso de datos", st.dataLockdown) { st.dataLockdown = it; markDirty() }
+        text(c4, "Velocidad compartida por dominio (KB/s)", 12f, false, grey)
+        val lrEdit = edit(c4, st.lockdownRateKb.toString(), "300", true)
+        c4.addView(btn("Guardar velocidad", false) {
+            val v = lrEdit.text.toString().trim().toIntOrNull()
+            if (v == null || v < 1) toast("Velocidad no válida") else { st.lockdownRateKb = v; markDirty(); toast("Guardado. Toca \"Aplicar cambios\".") }
+        })
+        lockBox = LinearLayout(this)
+        lockBox.orientation = LinearLayout.VERTICAL
+        c4.addView(lockBox)
+        val lockEdit = EditText(this)
+        lockEdit.hint = "ejemplo.com"
+        lockEdit.setSingleLine(true)
+        c4.addView(lockEdit, LinearLayout.LayoutParams(-1, -2))
+        c4.addView(btn("Añadir dominio permitido", false) {
+            val d = cleanDomain(lockEdit.text.toString())
+            if (d == null) toast("Dominio no válido") else {
+                val s = st.lockdownDomains(); s.add(d); st.saveLockdownDomains(s)
+                lockEdit.setText(""); markDirty(); renderConexion()
+            }
+        })
+        renderConexion()
+    }
+
+    private fun renderConexion() {
+        if (!::wnetBox.isInitialized) return
+        wnetBox.removeAllViews()
+        val nets = st.wifiNets()
+        if (nets.isEmpty()) text(wnetBox, "Ninguna Wi-Fi guardada.", 12f, false, grey)
+        for (n in nets.sortedBy { it.tier }) {
+            val row = card()
+            text(row, n.ssid + (if (n.decisive) "  ★ decisiva" else ""), 14f, true)
+            text(row, "Prioridad " + n.tier + (if (n.sec == 0) " · abierta" else if (n.sec == 1) " · WPA2" else " · WPA3"), 12f, false, grey)
+            val br = LinearLayout(this)
+            br.orientation = LinearLayout.HORIZONTAL
+            br.addView(small("Editar", green) { wnetDialog(n) })
+            br.addView(small("Eliminar", Color.parseColor("#C62828")) {
+                val l = st.wifiNets().toMutableList(); l.removeAll { it.ssid == n.ssid }
+                st.saveWifiNets(l); markDirty(); renderConexion()
+            })
+            row.addView(br)
+        }
+        if (!::lockBox.isInitialized) return
+        lockBox.removeAllViews()
+        renderDomList(lockBox, st.lockdownDomains(), "Ningún dominio permitido todavía.") { d ->
+            val s = st.lockdownDomains(); s.remove(d); st.saveLockdownDomains(s); markDirty(); renderConexion()
+        }
+    }
+
+    private fun wnetDialog(existing: WNet?) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val eS = EditText(this); eS.hint = "Nombre de la red (SSID)"; eS.setText(existing?.ssid ?: "")
+        val eP = EditText(this); eP.hint = "Contraseña (vacío si es abierta)"; eP.setText(existing?.pass ?: "")
+        box.addView(eS, LinearLayout.LayoutParams(-1, -2))
+        box.addView(eP, LinearLayout.LayoutParams(-1, -2))
+        val secs = listOf("Abierta", "WPA2", "WPA3")
+        val spS = Spinner(this); spS.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, secs); spS.setSelection(existing?.sec ?: 1)
+        box.addView(spS)
+        val tiers = listOf("1 · Principal", "2 · Secundaria", "3 · Respaldo")
+        val spT = Spinner(this); spT.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, tiers); spT.setSelection((existing?.tier ?: 1) - 1)
+        box.addView(spT)
+        val swDec = android.widget.Switch(this); swDec.text = "Red decisiva (gana siempre si está al alcance)"; swDec.isChecked = existing?.decisive ?: false
+        box.addView(swDec)
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "Añadir Wi-Fi" else "Editar Wi-Fi")
+            .setView(box)
+            .setPositiveButton("Guardar") { _, _ ->
+                val ssid = eS.text.toString().trim()
+                if (ssid.isEmpty()) { toast("Pon el nombre de la red"); return@setPositiveButton }
+                val l = st.wifiNets().toMutableList()
+                if (existing != null) l.removeAll { it.ssid == existing.ssid }
+                if (l.size >= 50 && existing == null) { toast("Ya hay 50 redes guardadas (el máximo)"); return@setPositiveButton }
+                val wn = WNet(ssid, eP.text.toString(), spS.selectedItemPosition)
+                wn.tier = spT.selectedItemPosition + 1
+                wn.decisive = swDec.isChecked
+                l.add(wn)
+                st.saveWifiNets(l)
+                markDirty(); renderConexion()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun buildSettings() {
